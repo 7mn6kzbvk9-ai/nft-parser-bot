@@ -19,18 +19,18 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 import aiohttp
 
 try:
-    import brotli
+  import brotli
 
-    HAS_BROTLI = True
+  HAS_BROTLI = True
 except ImportError:
-    HAS_BROTLI = False
+  HAS_BROTLI = False
 
 try:
-    import zstandard
+  import zstandard
 
-    HAS_ZSTD = True
+  HAS_ZSTD = True
 except ImportError:
-    HAS_ZSTD = False
+  HAS_ZSTD = False
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9299103380:AAHFSPfy_GN83AyNIZ5Qm2RebYfmovrTMKo")
@@ -47,22 +47,83 @@ PARSER_PROXIES: list[str] = [
     p.strip() for p in os.getenv("PARSER_PROXIES", "").split(",") if p.strip()
 ]
 PARSER_RANGE_SIZE = 2000
-PARSER_MAX_PAGES = 12
-PARSER_DELAY = float(os.getenv("PARSER_DELAY", "0.7"))
+PARSER_MAX_PAGES = 15
+PARSER_DELAY = float(os.getenv("PARSER_DELAY", "0.6"))
 
-COLLECTIONS = [
-    "PlushPepe",
-    "DurovsCap",
-    "PreciousPeach",
-    "AstralShard",
-    "EternalRose",
+ALL_COLLECTIONS = [
+    "SantaHat",
     "SignetRing",
+    "PreciousPeach",
+    "PlushPepe",
+    "SpicedWine",
+    "JellyBunny",
+    "DurovsCap",
+    "PerfumeBottle",
+    "EternalRose",
+    "BerryBox",
     "VintageCigar",
-    "ToyBear",
+    "MagicPotion",
+    "KissedFrog",
+    "HexPot",
+    "EvilEye",
+    "SharpTongue",
+    "TrappedHeart",
+    "SkullFlower",
+    "ScaredCat",
+    "SpyAgaric",
+    "HomemadeCake",
+    "GenieLamp",
+    "LunarSnake",
+    "PartySparkler",
+    "JesterHat",
+    "WitchHat",
+    "HangingStar",
+    "LoveCandle",
     "CookieHeart",
+    "DeskCalendar",
+    "JingleBells",
+    "SnowMittens",
+    "VoodooDoll",
+    "MadPumpkin",
+    "HypnoLollipop",
+    "BDayCandle",
+    "BunnyMuffin",
+    "AstralShard",
+    "FlyingBroom",
+    "CrystalBall",
+    "EternalCandle",
+    "SwissWatch",
+    "GingerCookie",
+    "MiniOscar",
     "LolPop",
-    "DiamondRing",
+    "IonGem",
+    "StarNotepad",
     "LootBag",
+    "LovePotion",
+    "ToyBear",
+    "DiamondRing",
+    "SakuraFlower",
+    "SleighBell",
+    "TopHat",
+    "RecordPlayer",
+    "WinterWreath",
+    "SnowGlobe",
+    "ElectricSkull",
+    "TamaGadget",
+    "CandyCane",
+    "NekoHelmet",
+    "JackInTheBox",
+    "EasterEgg",
+    "BondedRing",
+    "PetSnake",
+    "SnakeBox",
+    "XmasStocking",
+    "BigYear",
+    "HolidayDrink",
+    "GemSignet",
+    "LightSword",
+    "RestlessJar",
+    "NailBracelet",
 ]
 
 COLLECTION_BASE_PRICES = {
@@ -79,20 +140,24 @@ COLLECTION_BASE_PRICES = {
 }
 
 IGNORE_USERNAMES = {
+    "giftstoportals",
+    "giftrelayer",
     "telegram",
     "durov",
     "fragment",
-    "giftsrelayer",
-    "giftstoportals",
+    "major_speakers",
     "mrktbank",
     "gemsrelayer",
+    "gifts_tester",
     "",
 }
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0",
 ]
 
 QUICK_SEARCH_MODES = {
@@ -403,6 +468,26 @@ def save_targets_bulk(items: list[tuple[str, str, float]]) -> int:
   return saved
 
 
+def get_db_counts() -> dict[str, int]:
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  total_all = cur.execute("SELECT COUNT(*) FROM parsed_targets").fetchone()[0]
+  easy = cur.execute(
+      "SELECT COUNT(*) FROM parsed_targets WHERE price_ton >= 5.0 AND price_ton"
+      " <= 10.0"
+  ).fetchone()[0]
+  medium = cur.execute(
+      "SELECT COUNT(*) FROM parsed_targets WHERE price_ton > 10.0 AND price_ton"
+      " <= 30.0"
+  ).fetchone()[0]
+  hard = cur.execute(
+      "SELECT COUNT(*) FROM parsed_targets WHERE price_ton > 30.0 AND price_ton"
+      " <= 120.0"
+  ).fetchone()[0]
+  conn.close()
+  return {"all": total_all, "easy": easy, "medium": medium, "hard": hard}
+
+
 def get_targets_batch(
     min_ton: float, max_ton: float, offset: int = 0, limit: int = PAGE_SIZE
 ) -> tuple[list[tuple[str, str, float]], int]:
@@ -423,27 +508,8 @@ def get_targets_batch(
         """,
       (min_ton, max_ton, limit, offset),
   ).fetchall()
-
-  if len(rows) < limit:
-    seen = {(r[0], r[1]) for r in rows}
-    fallback = cur.execute(
-        """
-            SELECT username, gift_name, price_ton
-            FROM parsed_targets
-            ORDER BY ABS(price_ton - ?) ASC, id DESC
-            LIMIT ?
-            """,
-        ((min_ton + max_ton) / 2.0, limit * 2),
-    ).fetchall()
-    for item in fallback:
-      if (item[0], item[1]) not in seen:
-        rows.append(item)
-        seen.add((item[0], item[1]))
-      if len(rows) >= limit:
-        break
-
   conn.close()
-  return rows[:limit], max(total, len(rows))
+  return rows, total
 
 
 def _decompress(raw: bytes, encoding: str | None) -> bytes:
@@ -499,42 +565,62 @@ def _extract_records(data: dict, collection: str) -> list[tuple[str, str, float]
   return out
 
 
-async def _fetch_api_page(
-    session: aiohttp.ClientSession,
-    params: dict,
-    proxy: str | None,
-) -> dict | None:
+def _get_random_headers() -> dict[str, str]:
+  ua = random.choice(USER_AGENTS)
   headers = {
       "Accept": "*/*",
       "Accept-Encoding": "gzip, deflate, br, zstd",
       "Accept-Language": "en-US,en;q=0.9",
       "Referer": "https://peek.tg/search",
       "Origin": "https://peek.tg",
-      "User-Agent": random.choice(USER_AGENTS),
+      "User-Agent": ua,
+      "Sec-Fetch-Dest": "empty",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Site": "same-origin",
   }
+  if "Chrome" in ua:
+    headers["Sec-Ch-Ua"] = (
+        '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"'
+    )
+    headers["Sec-Ch-Ua-Mobile"] = "?0"
+    headers["Sec-Ch-Ua-Platform"] = (
+        '"macOS"' if "Macintosh" in ua else '"Windows"'
+    )
+  return headers
+
+
+async def _fetch_api_page(
+    session: aiohttp.ClientSession,
+    params: dict,
+    proxy: str | None,
+) -> tuple[dict | None, int | None]:
   for attempt in range(1, 4):
     try:
       async with session.get(
           PARSER_API_URL,
           params=params,
-          headers=headers,
+          headers=_get_random_headers(),
           proxy=proxy,
           timeout=aiohttp.ClientTimeout(total=15),
       ) as resp:
         raw = await resp.read()
         if resp.status == 429:
           await asyncio.sleep(8 * attempt)
+          if attempt == 3:
+            return None, 429
           continue
         if resp.status == 403:
           await asyncio.sleep(4 * attempt)
+          if attempt == 3:
+            return None, 403
           continue
         if resp.status != 200:
-          return None
+          return None, resp.status
         body = _decompress(raw, resp.headers.get("Content-Encoding"))
-        return json.loads(body)
+        return json.loads(body), 200
     except Exception:
       await asyncio.sleep(0.5 * attempt)
-  return None
+  return None, None
 
 
 async def background_nft_parser():
@@ -545,7 +631,7 @@ async def background_nft_parser():
 
   async with aiohttp.ClientSession() as session:
     while True:
-      collection = COLLECTIONS[col_idx % len(COLLECTIONS)]
+      collection = ALL_COLLECTIONS[col_idx % len(ALL_COLLECTIONS)]
       col_idx += 1
       proxy = (
           PARSER_PROXIES[proxy_idx % len(PARSER_PROXIES)]
@@ -556,7 +642,7 @@ async def background_nft_parser():
         proxy_idx += 1
 
       try:
-        max_data = await _fetch_api_page(
+        max_data, status = await _fetch_api_page(
             session,
             {
                 "name": collection,
@@ -567,6 +653,12 @@ async def background_nft_parser():
             },
             proxy,
         )
+        if status in (403, 429):
+          logging.warning(
+              f"[PARSER] {collection}: статус {status} (прокси:"
+              f" {'да' if proxy else 'нет'})"
+          )
+
         max_num = 0
         if max_data and max_data.get("results"):
           max_num = int(max_data["results"][0].get("giftNumber") or 0)
@@ -591,7 +683,7 @@ async def background_nft_parser():
           if gift_range:
             params["giftNumber"] = f"{gift_range[0]}-{gift_range[1]}"
 
-          data = await _fetch_api_page(session, params, proxy)
+          data, _ = await _fetch_api_page(session, params, proxy)
           if not data:
             break
           rows = _extract_records(data, collection)
@@ -611,7 +703,7 @@ async def background_nft_parser():
       except Exception as e:
         logging.warning(f"[PARSER] Ошибка цикла для {collection}: {e}")
 
-      await asyncio.sleep(3)
+      await asyncio.sleep(2)
 
 
 # --- КЛАВИАТУРЫ ---
@@ -1018,14 +1110,14 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
   )
   if not rows:
     await callback.answer(
-        "Парсер ещё наполняет базу, повтори через пару секунд", show_alert=True
+        "В этом диапазоне TON пока нет записей, ждём парсер", show_alert=True
     )
     return
 
   lines = []
   preview_url = None
   batch = rows[:PAGE_SIZE]
-  for idx, (uname, gift, _) in enumerate(batch):
+  for idx, (uname, gift, price) in enumerate(batch):
     clean_u = uname.lstrip("@")
     slug = _make_slug(gift)
     nft_url = f"https://t.me/nft/{slug}"
@@ -1033,12 +1125,12 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
     if idx == len(batch) - 1:
       preview_url = nft_url
     lines.append(
-        f'🔍 <a href="{nft_url}">LINK NFT</a> | @{clean_u} | <a'
-        f' href="{chat_url}">Написать</a>'
+        f'🔍 <a href="{nft_url}">LINK NFT</a> | @{clean_u} |'
+        f' <b>{price:g} TON</b> | <a href="{chat_url}">Написать</a>'
     )
 
   text = (
-      f"🔍 <b>Найдено подарков: {total} шт.</b>\n\n"
+      f"🔍 <b>{cfg['title']} — найдено: {total} шт.</b>\n\n"
       + "\n".join(lines)
       + (f"\n\n{preview_url}" if preview_url else "")
   )
@@ -1051,6 +1143,20 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
 
 
 # --- СКРЫТАЯ АДМИН-ПАНЕЛЬ И КОМАНДЫ ---
+@dp.message(Command("stats"))
+async def cmd_stats(message: types.Message):
+  if not is_admin(message.from_user.id):
+    return
+  c = get_db_counts()
+  await message.answer(
+      "<b>📊 База parsed_targets</b>\n\n"
+      f"• Всего записей: <b>{c['all']}</b>\n"
+      f"• Лёгкий (5–10 TON): <b>{c['easy']}</b>\n"
+      f"• Средний (10–30 TON): <b>{c['medium']}</b>\n"
+      f"• Сложный (30–120 TON): <b>{c['hard']}</b>"
+  )
+
+
 @dp.message(Command("admin"))
 async def cmd_admin(message: types.Message, state: FSMContext):
   if not is_admin(message.from_user.id):
