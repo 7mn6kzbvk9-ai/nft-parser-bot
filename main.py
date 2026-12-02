@@ -191,3 +191,89 @@ TEXT_MAIN_MENU = (
 async def cmd_start(message: types.Message):
     user = message.from_user
     register_user(user.id, user.username)
+    active, _ = has_active_sub(user.id)
+    if active:
+        await message.answer(TEXT_MAIN_MENU, reply_markup=kb_main_menu())
+    else:
+        await message.answer(TEXT_START_UNPAID, reply_markup=kb_welcome_pay())
+
+
+@dp.callback_query(F.data == "back_start")
+async def cb_back_start(callback: types.CallbackQuery):
+    active, _ = has_active_sub(callback.from_user.id)
+    if active:
+        await callback.message.edit_text(TEXT_MAIN_MENU, reply_markup=kb_main_menu())
+    else:
+        await callback.message.edit_text(TEXT_START_UNPAID, reply_markup=kb_welcome_pay())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "pay_menu")
+async def cb_pay_menu(callback: types.CallbackQuery):
+    await callback.message.edit_text(TEXT_PAY_DETAILS, reply_markup=kb_payment_details())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "paid_confirm")
+async def cb_paid_confirm(callback: types.CallbackQuery):
+    await callback.message.edit_text(TEXT_PAID_CONFIRM, reply_markup=kb_write_admin())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("menu_"))
+async def cb_menu_sections(callback: types.CallbackQuery):
+    active, until_str = has_active_sub(callback.from_user.id)
+    if not active:
+        await callback.message.edit_text(TEXT_START_UNPAID, reply_markup=kb_welcome_pay())
+        await callback.answer("Подписка не активна", show_alert=True)
+        return
+
+    if callback.data == "menu_profile":
+        text = (
+            f"<b>👤 Мой профиль</b>\n\n"
+            f"ID: <code>{callback.from_user.id}</code>\n"
+            f"Подписка активна до: <b>{until_str}</b>"
+        )
+    else:
+        text = "<b>🛠 Раздел в разработке</b>\n\nФункция скоро будет добавлена."
+
+    await callback.message.edit_text(text, reply_markup=kb_main_menu())
+    await callback.answer()
+
+
+# --- АДМИН-КОМАНДЫ ---
+@dp.message(Command("grant"))
+async def cmd_grant(message: types.Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not command.args:
+        await message.answer("Использование: <code>/grant USER_ID [DAYS]</code>")
+        return
+    parts = command.args.split()
+    target_id = int(parts[0])
+    days = int(parts[1]) if len(parts) > 1 else SUB_DAYS
+    until_str = grant_sub(target_id, days)
+    await message.answer(f"✅ Подписка выдана <code>{target_id}</code> до <b>{until_str}</b>.")
+
+
+@dp.message(Command("revoke"))
+async def cmd_revoke(message: types.Message, command: CommandObject):
+    if message.from_user.id != ADMIN_ID:
+        return
+    if not command.args:
+        await message.answer("Использование: <code>/revoke USER_ID</code>")
+        return
+    target_id = int(command.args.split()[0])
+    revoke_sub(target_id)
+    await message.answer(f"🚫 Подписка у <code>{target_id}</code> отозвана.")
+
+
+# --- ЗАПУСК ---
+async def main():
+    init_db()
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
