@@ -18,6 +18,8 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = "9299103380:AAHFSPfy_GN83AyNIZ5Qm2RebYfmovrTMKo"
+
+# Эти данные оставлены из твоего исходного файла. Измени, если они уже неактуальны.
 ADMIN_ID = 5981570909
 
 WALLET_ADDRESS = "UQD5xHUqraUnBavUz-l5PEySxw3GVj29zgL5eFCjY7LCkRJ6"
@@ -129,6 +131,10 @@ def init_db():
             price_ton REAL NOT NULL
         )
         """
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_parsed_targets_price_id "
+        "ON parsed_targets(price_ton, id DESC)"
     )
     conn.commit()
     conn.close()
@@ -305,9 +311,7 @@ def list_promocodes() -> list[tuple[str, int, int]]:
     rows = cur.execute("SELECT code, days, uses_left FROM promocodes ORDER BY code").fetchall()
     conn.close()
     return rows
-
-
-def add_parsed_target(username: str, gift_name: str, price_ton: float):
+    def add_parsed_target(username: str, gift_name: str, price_ton: float):
     clean_user = username.strip()
     if clean_user and not clean_user.startswith("@"):
         clean_user = f"@{clean_user}"
@@ -381,56 +385,76 @@ async def _probe_single_nft(
 
 
 async def fetch_live_targets_parallel(mode_key: str, target_new: int = 10):
-    """Ищет реальных людей с NFT-подарками по страницам t.me/nft/..."""
+    """Сканирует публичные страницы t.me/nft/... в фоне и сохраняет владельцев в SQLite."""
     cols = COLLECTIONS_BY_MODE.get(mode_key, COLLECTIONS_BY_MODE["easy"])
     items = list(cols.items())
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
     }
 
     collected: list[tuple[str, str, float]] = []
+    connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300)
     try:
-        async with aiohttp.ClientSession(headers=headers) as session:
-            for _ in range(4):
-                if len(collected) >= target_new:
-                    break
-                tasks = [
-                    _probe_single_nft(session, *random.choice(items)[1][:0], *random.choice(items))
-                    for _ in range(0)
-                ]
+        async with aiohttp.ClientSession(
+            headers=headers,
+            connector=connector,
+            timeout=aiohttp.ClientTimeout(total=8, connect=4),
+        ) as session:
+            # 2 batches x 25 requests. Ограничение TCPConnector держит не больше 10
+            # одновременных подключений, чтобы не создавать лишнюю нагрузку.
+            for _ in range(2):
                 tasks = []
                 for _ in range(25):
                     slug, (max_num, base_price) = random.choice(items)
                     tasks.append(_probe_single_nft(session, slug, max_num, base_price))
-                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
-                for r in results:
-                    if r is not None:
-                        collected.append(r)
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, tuple) and len(result) == 3:
+                        collected.append(result)
                         if len(collected) >= target_new:
                             break
+                if len(collected) >= target_new:
+                    break
 
         if collected:
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            for uname, gift_title, price_val in collected:
-                exists = cur.execute(
-                    "SELECT 1 FROM parsed_targets WHERE gift_name = ?",
-                    (gift_title,),
-                ).fetchone()
-                if not exists:
-                    cur.execute(
-                        "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
-                        (uname, gift_title, price_val),
-                    )
-            conn.commit()
-            conn.close()
-            logging.info(f"[NFT SEARCH] Найдено {len(collected)} людей для режима {mode_key}")
+            conn = sqlite3.connect(DB_PATH, timeout=10)
+            try:
+                cur = conn.cursor()
+                for uname, gift_title, price_val in collected:
+                    exists = cur.execute(
+                        "SELECT 1 FROM parsed_targets WHERE gift_name = ? LIMIT 1",
+                        (gift_title,),
+                    ).fetchone()
+                    if not exists:
+                        cur.execute(
+                            "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
+                            (uname, gift_title, price_val),
+                        )
+                conn.commit()
+            finally:
+                conn.close()
+            logging.info("[NFT SEARCH] Проверено найдено %s записей для режима %s", len(collected), mode_key)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
-        logging.warning(f"[NFT SEARCH] Ошибка поиска: {e}")
+        logging.warning("[NFT SEARCH] Ошибка фонового сканирования (%s): %s", mode_key, e)
 
 
-# --- КЛАВИАТУРЫ ---
+async def background_nft_updater():
+    """Постоянно наполняет локальную базу; пользовательский поиск её только читает."""
+    await asyncio.sleep(2)
+    while True:
+        for mode_key in COLLECTIONS_BY_MODE:
+            try:
+                await fetch_live_targets_parallel(mode_key, target_new=10)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.exception("[NFT SEARCH] Ошибка обновления режима %s", mode_key)
+        # Следующий цикл запускается независимо от нажатий пользователей.
+        await asyncio.sleep(45)
+        # --- КЛАВИАТУРЫ ---
 def kb_welcome_pay() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -725,16 +749,15 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    await callback.answer("Ищу людей с NFT...")
+    await callback.answer("Показываю сохранённые результаты...")
+    # Здесь нет сетевого парсинга: кнопка делает только быстрый запрос к SQLite.
     rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
-
-    if len(rows) < PAGE_SIZE:
-        await fetch_live_targets_parallel(mode_key, target_new=PAGE_SIZE)
-        rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
 
     if not rows:
         await callback.message.edit_text(
-            "🔍 <b>Найдено подарков: 0 шт.</b>\n\nПопробуйте нажать ещё раз — парсер ищет открытые профили владельцев.",
+            "🔍 <b>Пока нет сохранённых результатов.</b>\n\n"
+            "Фоновый парсер проверяет публичные страницы Telegram и добавляет найденное в базу. "
+            "Попробуйте снова немного позже.",
             reply_markup=kb_quick_search_levels(),
         )
         return
@@ -751,8 +774,7 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
         lines.append(
             f'🔍 <a href="{nft_url}">LINK NFT</a> | @{clean_u} | <a href="{chat_url}">Написать</a>'
         )
-
-    text = (
+            text = (
         f"🔍 <b>Найдено подарков: {total} шт.</b>\n\n"
         + "\n".join(lines)
         + (f"\n\n{preview_url}" if preview_url else "")
@@ -762,9 +784,7 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
         reply_markup=kb_search_results(mode_key, offset, total),
         disable_web_page_preview=False,
     )
-
-
-# --- СКРЫТАЯ АДМИН-ПАНЕЛЬ И КОМАНДЫ ---
+    # --- СКРЫТАЯ АДМИН-ПАНЕЛЬ И КОМАНДЫ ---
 @dp.message(Command("admin"))
 async def cmd_admin(message: types.Message, state: FSMContext):
     if not is_admin(message.from_user.id):
@@ -1023,7 +1043,15 @@ async def cmd_unban(message: types.Message, command: CommandObject):
 async def main():
     init_db()
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    updater_task = asyncio.create_task(background_nft_updater())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        updater_task.cancel()
+        try:
+            await updater_task
+        except asyncio.CancelledError:
+            pass
 
 
 if __name__ == "__main__":
