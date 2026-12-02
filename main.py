@@ -1,9 +1,12 @@
 import asyncio
 import logging
 import os
+import random
+import re
 import sqlite3
 from datetime import datetime, timedelta
 
+import aiohttp
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -27,20 +30,31 @@ QUICK_SEARCH_MODES = {
         "title": "🟢 Лёгкий поиск",
         "min_ton": 5.0,
         "max_ton": 10.0,
-        "desc": "От самых дешёвых подарков до 10 TON",
     },
     "medium": {
         "title": "🟡 Средний поиск",
         "min_ton": 10.0,
         "max_ton": 30.0,
-        "desc": "Подарки от 10 до 30 TON (от дешёвых к дорогим)",
     },
     "hard": {
         "title": "🔴 Сложный поиск",
         "min_ton": 30.0,
         "max_ton": 120.0,
-        "desc": "Подарки от 30 до 120 TON (от дешёвых к дорогим)",
     },
+}
+
+# Коллекции для фонового парсинга: "Slug": (макс_номер, примерная_цена_в_TON)
+NFT_COLLECTIONS = {
+    "LushBouquet": (35000, 6.5),
+    "ToyBear": (25000, 8.2),
+    "LolPop": (50000, 5.5),
+    "CookieHeart": (40000, 7.0),
+    "SignetRing": (18000, 18.0),
+    "VintageCigar": (12000, 24.5),
+    "EternalRose": (15000, 21.0),
+    "PlushPepe": (3000, 85.0),
+    "DurovsCap": (4500, 95.0),
+    "PreciousPeach": (3500, 65.0),
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -316,13 +330,69 @@ def get_targets_batch(
         SELECT username, gift_name, price_ton
         FROM parsed_targets
         WHERE price_ton >= ? AND price_ton <= ?
-        ORDER BY price_ton ASC, id ASC
+        ORDER BY price_ton ASC, id DESC
         LIMIT ? OFFSET ?
         """,
         (min_ton, max_ton, limit, offset),
     ).fetchall()
     conn.close()
     return rows, total
+
+
+def get_total_targets_count() -> int:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    count = cur.execute("SELECT COUNT(*) FROM parsed_targets").fetchone()[0]
+    conn.close()
+    return count
+
+
+# --- ФОНОВЫЙ ПАРСЕР ---
+async def background_nft_parser():
+    """Фоновый парсер: 24/7 проверяет публичные NFT-подарки и сохраняет реальных владельцев."""
+    await asyncio.sleep(3)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    async with aiohttp.ClientSession(headers=headers) as session:
+        while True:
+            try:
+                slug = random.choice(list(NFT_COLLECTIONS.keys()))
+                max_num, floor_price = NFT_COLLECTIONS[slug]
+                num = random.randint(1, max_num)
+                url = f"https://t.me/nft/{slug}-{num}"
+
+                async with session.get(url, timeout=10) as resp:
+                    if resp.status == 200:
+                        html = await resp.text()
+                        owner_match = re.search(
+                            r'Owner</th>\s*<td><a href="https://t\.me/([^"]+)"', html
+                        )
+                        if owner_match:
+                            raw_user = owner_match.group(1)
+                            if not raw_user.startswith("+"):
+                                username = f"@{raw_user}"
+                                gift_title = f"{slug} #{num}"
+
+                                conn = sqlite3.connect(DB_PATH)
+                                cur = conn.cursor()
+                                exists = cur.execute(
+                                    "SELECT 1 FROM parsed_targets WHERE gift_name = ?",
+                                    (gift_title,),
+                                ).fetchone()
+                                if not exists:
+                                    cur.execute(
+                                        "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
+                                        (username, gift_title, floor_price),
+                                    )
+                                    conn.commit()
+                                    logging.info(
+                                        f"[PARSER] Нашёл: {username} | {gift_title} ({floor_price} TON)"
+                                    )
+                                conn.close()
+            except Exception as e:
+                logging.warning(f"[PARSER] Ошибка: {e}")
+
+            await asyncio.sleep(1.5)
 
 
 # --- КЛАВИАТУРЫ ---
@@ -383,18 +453,26 @@ def kb_quick_search_levels() -> InlineKeyboardMarkup:
 
 def kb_search_results(mode_key: str, offset: int, total: int) -> InlineKeyboardMarkup:
     rows_kb = []
-    next_offset = offset + PAGE_SIZE
-    if next_offset < total:
-        rows_kb.append(
-            [
-                InlineKeyboardButton(
-                    text=f"▶️ Ещё 10 (осталось {total - next_offset})",
-                    callback_data=f"qs_page:{mode_key}:{next_offset}",
-                )
-            ]
+    nav_row = []
+    if offset > 0:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="⬅️ Назад",
+                callback_data=f"qs_page:{mode_key}:{max(0, offset - PAGE_SIZE)}",
+            )
         )
-    rows_kb.append([InlineKeyboardButton(text="🔙 К уровням поиска", callback_data="menu_quick")])
-    rows_kb.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="back_start")])
+    if offset + PAGE_SIZE < total:
+        nav_row.append(
+            InlineKeyboardButton(
+                text="➡️ Вперёд",
+                callback_data=f"qs_page:{mode_key}:{offset + PAGE_SIZE}",
+            )
+        )
+    if nav_row:
+        rows_kb.append(nav_row)
+
+    rows_kb.append([InlineKeyboardButton(text="🔄 Заново", callback_data=f"qs_page:{mode_key}:0")])
+    rows_kb.append([InlineKeyboardButton(text="← Вернуться в меню", callback_data="menu_quick")])
     return InlineKeyboardMarkup(inline_keyboard=rows_kb)
 
 
@@ -578,9 +656,11 @@ async def cb_menu_sections(callback: types.CallbackQuery):
         return
 
     if callback.data == "menu_quick":
+        total_in_db = get_total_targets_count()
         text = (
             "<b>🔍 Быстрый поиск</b>\n\n"
-            "Выберите уровень поиска (выдача по 10 человек за запрос, от дешёвых к дорогим):\n"
+            f"В базе найдено реальных владельцев: <b>{total_in_db} чел.</b>\n"
+            "Выберите уровень поиска (выдача по 10 человек, от дешёвых к дорогим):\n\n"
             "• <b>Лёгкий:</b> 5–10 TON\n"
             "• <b>Средний:</b> 10–30 TON\n"
             "• <b>Сложный:</b> 30–120 TON"
@@ -624,20 +704,25 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
     if not rows:
         text = (
             f"<b>{cfg['title']} ({cfg['min_ton']:g}–{cfg['max_ton']:g} TON)</b>\n\n"
-            "В этом диапазоне пока пусто. Записей в базе нет."
+            "⏳ Парсер прямо сейчас собирает подарки в этом диапазоне. Попробуйте нажать ещё раз через 5–10 секунд."
         )
         await callback.message.edit_text(text, reply_markup=kb_quick_search_levels())
         await callback.answer()
         return
 
-    lines = [
-        f"{offset + idx}. <code>{uname}</code> — <b>{gift}</b> — <b>{price:g} TON</b>"
-        for idx, (uname, gift, price) in enumerate(rows, start=1)
-    ]
+    lines = []
+    for uname, gift, price in rows:
+        clean_u = uname.lstrip("@")
+        slug = gift.replace(" ", "").replace("#", "-")
+        nft_url = f"https://t.me/nft/{slug}"
+        chat_url = f"https://t.me/{clean_u}"
+        lines.append(
+            f'🔍 <a href="{nft_url}">LINK NFT</a> | @{clean_u} ({price:g} TON) | <a href="{chat_url}">Написать</a>'
+        )
+
     text = (
-        f"<b>{cfg['title']} ({cfg['min_ton']:g}–{cfg['max_ton']:g} TON)</b>\n"
-        f"<i>{cfg['desc']}</i>\n"
-        f"Показано {offset + 1}–{offset + len(rows)} из {total}:\n\n"
+        f"<b>🔍 Найдено подарков: {total} шт.</b>\n"
+        f"<i>{cfg['title']} ({cfg['min_ton']:g}–{cfg['max_ton']:g} TON) | Стр. {offset // PAGE_SIZE + 1}</i>\n\n"
         + "\n".join(lines)
     )
     await callback.message.edit_text(text, reply_markup=kb_search_results(mode_key, offset, total))
@@ -650,8 +735,12 @@ async def cmd_admin(message: types.Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     await state.clear()
+    total_targets = get_total_targets_count()
     await message.answer(
-        f"<b>🛡 Админ-панель</b>\n\nБаза данных: <code>{DB_PATH}</code>\nВыберите действие:",
+        f"<b>🛡 Админ-панель</b>\n\n"
+        f"База данных: <code>{DB_PATH}</code>\n"
+        f"Спарсено целей: <b>{total_targets}</b>\n\n"
+        "Выберите действие:",
         reply_markup=kb_admin_panel(),
     )
 
@@ -661,8 +750,12 @@ async def cb_adm_back(callback: types.CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         return
     await state.clear()
+    total_targets = get_total_targets_count()
     await callback.message.edit_text(
-        f"<b>🛡 Админ-панель</b>\n\nБаза данных: <code>{DB_PATH}</code>\nВыберите действие:",
+        f"<b>🛡 Админ-панель</b>\n\n"
+        f"База данных: <code>{DB_PATH}</code>\n"
+        f"Спарсено целей: <b>{total_targets}</b>\n\n"
+        "Выберите действие:",
         reply_markup=kb_admin_panel(),
     )
     await callback.answer()
@@ -833,7 +926,7 @@ async def cb_adm_add_target(callback: types.CallbackQuery, state: FSMContext):
         return
     await state.set_state(AdminStates.waiting_add_target)
     await callback.message.edit_text(
-        "Отправь запись в формате:\n<code>@username Название_подарка Цена_в_TON</code>\nНапример: <code>@durov Plush_Pepe 8.5</code>",
+        "Отправь запись в формате:\n<code>@username Название_подарка Цена_в_TON</code>\nНапример: <code>@durov PlushPepe#1 8.5</code>",
         reply_markup=kb_admin_cancel(),
     )
     await callback.answer()
@@ -903,6 +996,7 @@ async def cmd_unban(message: types.Message, command: CommandObject):
 async def main():
     init_db()
     await bot.delete_webhook(drop_pending_updates=True)
+    asyncio.create_task(background_nft_parser())
     await dp.start_polling(bot)
 
 
