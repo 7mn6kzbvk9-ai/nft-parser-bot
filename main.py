@@ -20,6 +20,28 @@ WALLET_ADDRESS = "UQD5xHUqraUnBavUz-l5PEySxw3GVj29zgL5eFCjY7LCkRJ6"
 ADMIN_USERNAME = "fr7gment"
 SUB_DAYS = 90
 SUB_PRICE = "2 TON"
+PAGE_SIZE = 10
+
+QUICK_SEARCH_MODES = {
+    "easy": {
+        "title": "🟢 Лёгкий поиск",
+        "min_ton": 5.0,
+        "max_ton": 10.0,
+        "desc": "От самых дешёвых подарков до 10 TON",
+    },
+    "medium": {
+        "title": "🟡 Средний поиск",
+        "min_ton": 10.0,
+        "max_ton": 30.0,
+        "desc": "Подарки от 10 до 30 TON (от дешёвых к дорогим)",
+    },
+    "hard": {
+        "title": "🔴 Сложный поиск",
+        "min_ton": 30.0,
+        "max_ton": 120.0,
+        "desc": "Подарки от 30 до 120 TON (от дешёвых к дорогим)",
+    },
+}
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -36,6 +58,7 @@ class AdminStates(StatesGroup):
     waiting_ban_id = State()
     waiting_unban_id = State()
     waiting_create_promo = State()
+    waiting_add_target = State()
 
 
 class UserStates(StatesGroup):
@@ -75,6 +98,16 @@ def init_db():
             user_id INTEGER NOT NULL,
             code TEXT NOT NULL,
             PRIMARY KEY (user_id, code)
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS parsed_targets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            gift_name TEXT NOT NULL,
+            price_ton REAL NOT NULL
         )
         """
     )
@@ -255,6 +288,43 @@ def list_promocodes() -> list[tuple[str, int, int]]:
     return rows
 
 
+def add_parsed_target(username: str, gift_name: str, price_ton: float):
+    clean_user = username.strip()
+    if clean_user and not clean_user.startswith("@"):
+        clean_user = f"@{clean_user}"
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
+        (clean_user, gift_name.strip(), float(price_ton)),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_targets_batch(
+    min_ton: float, max_ton: float, offset: int = 0, limit: int = PAGE_SIZE
+) -> tuple[list[tuple[str, str, float]], int]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    total = cur.execute(
+        "SELECT COUNT(*) FROM parsed_targets WHERE price_ton >= ? AND price_ton <= ?",
+        (min_ton, max_ton),
+    ).fetchone()[0]
+    rows = cur.execute(
+        """
+        SELECT username, gift_name, price_ton
+        FROM parsed_targets
+        WHERE price_ton >= ? AND price_ton <= ?
+        ORDER BY price_ton ASC, id ASC
+        LIMIT ? OFFSET ?
+        """,
+        (min_ton, max_ton, limit, offset),
+    ).fetchall()
+    conn.close()
+    return rows, total
+
+
 # --- КЛАВИАТУРЫ ---
 def kb_welcome_pay() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -300,6 +370,34 @@ def kb_main_menu() -> InlineKeyboardMarkup:
     )
 
 
+def kb_quick_search_levels() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🟢 Лёгкий (5–10 TON)", callback_data="qs_page:easy:0")],
+            [InlineKeyboardButton(text="🟡 Средний (10–30 TON)", callback_data="qs_page:medium:0")],
+            [InlineKeyboardButton(text="🔴 Сложный (30–120 TON)", callback_data="qs_page:hard:0")],
+            [InlineKeyboardButton(text="🏠 В главное меню", callback_data="back_start")],
+        ]
+    )
+
+
+def kb_search_results(mode_key: str, offset: int, total: int) -> InlineKeyboardMarkup:
+    rows_kb = []
+    next_offset = offset + PAGE_SIZE
+    if next_offset < total:
+        rows_kb.append(
+            [
+                InlineKeyboardButton(
+                    text=f"▶️ Ещё 10 (осталось {total - next_offset})",
+                    callback_data=f"qs_page:{mode_key}:{next_offset}",
+                )
+            ]
+        )
+    rows_kb.append([InlineKeyboardButton(text="🔙 К уровням поиска", callback_data="menu_quick")])
+    rows_kb.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="back_start")])
+    return InlineKeyboardMarkup(inline_keyboard=rows_kb)
+
+
 def kb_admin_panel() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -315,6 +413,7 @@ def kb_admin_panel() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🎟 Создать промокод", callback_data="adm_promo_create"),
                 InlineKeyboardButton(text="📋 Список промокодов", callback_data="adm_promo_list"),
             ],
+            [InlineKeyboardButton(text="📥 Добавить цель в базу", callback_data="adm_add_target")],
         ]
     )
 
@@ -368,6 +467,10 @@ TEXT_MAIN_MENU = (
     "✅ Ваша подписка активна.\n"
     "👇 Выберите действие в меню ниже:"
 )
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id == ADMIN_ID
 
 
 async def check_blocked_message(message: types.Message) -> bool:
@@ -474,6 +577,18 @@ async def cb_menu_sections(callback: types.CallbackQuery):
         await callback.message.answer(TEXT_NO_SUB_SECTION, reply_markup=kb_welcome_pay())
         return
 
+    if callback.data == "menu_quick":
+        text = (
+            "<b>🔍 Быстрый поиск</b>\n\n"
+            "Выберите уровень поиска (выдача по 10 человек за запрос, от дешёвых к дорогим):\n"
+            "• <b>Лёгкий:</b> 5–10 TON\n"
+            "• <b>Средний:</b> 10–30 TON\n"
+            "• <b>Сложный:</b> 30–120 TON"
+        )
+        await callback.message.edit_text(text, reply_markup=kb_quick_search_levels())
+        await callback.answer()
+        return
+
     if callback.data == "menu_profile":
         text = (
             f"<b>👤 Мой профиль</b>\n\n"
@@ -487,11 +602,49 @@ async def cb_menu_sections(callback: types.CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data.startswith("qs_page:"))
+async def cb_quick_search_page(callback: types.CallbackQuery):
+    if await check_blocked_callback(callback):
+        return
+
+    active, _ = has_active_sub(callback.from_user.id)
+    if not active:
+        await callback.answer("Нужна подписка", show_alert=True)
+        await callback.message.answer(TEXT_NO_SUB_SECTION, reply_markup=kb_welcome_pay())
+        return
+
+    _, mode_key, offset_str = callback.data.split(":")
+    offset = int(offset_str)
+    cfg = QUICK_SEARCH_MODES.get(mode_key)
+    if not cfg:
+        await callback.answer()
+        return
+
+    rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
+    if not rows:
+        text = (
+            f"<b>{cfg['title']} ({cfg['min_ton']:g}–{cfg['max_ton']:g} TON)</b>\n\n"
+            "В этом диапазоне пока пусто. Записей в базе нет."
+        )
+        await callback.message.edit_text(text, reply_markup=kb_quick_search_levels())
+        await callback.answer()
+        return
+
+    lines = [
+        f"{offset + idx}. <code>{uname}</code> — <b>{gift}</b> — <b>{price:g} TON</b>"
+        for idx, (uname, gift, price) in enumerate(rows, start=1)
+    ]
+    text = (
+        f"<b>{cfg['title']} ({cfg['min_ton']:g}–{cfg['max_ton']:g} TON)</b>\n"
+        f"<i>{cfg['desc']}</i>\n"
+        f"Показано {offset + 1}–{offset + len(rows)} из {total}:\n\n"
+        + "\n".join(lines)
+    )
+    await callback.message.edit_text(text, reply_markup=kb_search_results(mode_key, offset, total))
+    await callback.answer()
+
+
 # --- СКРЫТАЯ АДМИН-ПАНЕЛЬ И КОМАНДЫ ---
-def is_admin(user_id: int) -> bool:
-    return user_id == ADMIN_ID
-
-
 @dp.message(Command("admin"))
 async def cmd_admin(message: types.Message, state: FSMContext):
     if not is_admin(message.from_user.id):
@@ -672,6 +825,40 @@ async def cb_adm_promo_list(callback: types.CallbackQuery):
         text = "<b>📋 Активные промокоды:</b>\n\n" + "\n".join(lines)
     await callback.message.edit_text(text, reply_markup=kb_admin_panel())
     await callback.answer()
+
+
+@dp.callback_query(F.data == "adm_add_target")
+async def cb_adm_add_target(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.set_state(AdminStates.waiting_add_target)
+    await callback.message.edit_text(
+        "Отправь запись в формате:\n<code>@username Название_подарка Цена_в_TON</code>\nНапример: <code>@durov Plush_Pepe 8.5</code>",
+        reply_markup=kb_admin_cancel(),
+    )
+    await callback.answer()
+
+
+@dp.message(AdminStates.waiting_add_target)
+async def process_adm_add_target(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        parts = (message.text or "").strip().split()
+        uname = parts[0]
+        price = float(parts[-1])
+        gift_name = " ".join(parts[1:-1]) if len(parts) > 2 else "Gift"
+        add_parsed_target(uname, gift_name, price)
+        await state.clear()
+        await message.answer(
+            f"📥 Добавлено: <code>{uname if uname.startswith('@') else '@'+uname}</code> — <b>{gift_name}</b> — <b>{price:g} TON</b>",
+            reply_markup=kb_admin_panel(),
+        )
+    except Exception:
+        await message.answer(
+            "Формат: <code>@username Название_подарка Цена_в_TON</code>",
+            reply_markup=kb_admin_cancel(),
+        )
 
 
 @dp.message(Command("grant"))
