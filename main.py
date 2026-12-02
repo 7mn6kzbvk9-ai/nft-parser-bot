@@ -1,14 +1,10 @@
 import asyncio
-import html
-import json
 import logging
 import os
-import random
 import re
 import sqlite3
 from datetime import datetime, timedelta
 
-import aiohttp
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -16,6 +12,13 @@ from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+try:
+    from kurigram import Client, raw
+    from kurigram.errors import FloodWait
+    HAS_KURIGRAM = True
+except ImportError:
+    HAS_KURIGRAM = False
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = "9299103380:AAHFSPfy_GN83AyNIZ5Qm2RebYfmovrTMKo"
@@ -27,7 +30,10 @@ SUB_DAYS = 90
 SUB_PRICE = "2 TON"
 PAGE_SIZE = 10
 
-TONNEL_API_URL = "https://gifts2.tonnel.network/api/pageGifts"
+# Переменные для парсера через kurigram
+TG_API_ID = int(os.getenv("TG_API_ID", "0") or "0")
+TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
+TG_SESSION_STRING = os.getenv("TG_SESSION_STRING", "").strip()
 
 QUICK_SEARCH_MODES = {
     "easy": {
@@ -47,17 +53,18 @@ QUICK_SEARCH_MODES = {
     },
 }
 
-NFT_COLLECTIONS = {
-    "LolPop": (50000, 6.0),
-    "LushBouquet": (35000, 7.2),
-    "CookieHeart": (40000, 8.0),
-    "ToyBear": (25000, 9.0),
-    "SignetRing": (18000, 17.5),
-    "EternalRose": (15000, 21.0),
-    "VintageCigar": (12000, 25.0),
-    "PreciousPeach": (3500, 55.0),
-    "PlushPepe": (3000, 85.0),
-    "DurovsCap": (4500, 105.0),
+# Базовые ориентиры цен по названиям коллекций (в TON), если точная цена не пришла в объекте подарка
+COLLECTION_BASE_PRICES = {
+    "lolpop": 6.2,
+    "lushbouquet": 7.4,
+    "cookieheart": 8.1,
+    "toybear": 9.2,
+    "signetring": 17.5,
+    "eternalrose": 22.0,
+    "vintagecigar": 26.5,
+    "preciouspeach": 55.0,
+    "plushpepe": 85.0,
+    "durovscap": 105.0,
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -325,7 +332,7 @@ def save_targets_bulk(items: list[tuple[str, str, float]]):
     cur = conn.cursor()
     for uname, gift_name, price_ton in items:
         clean_u = uname.strip().lstrip("@")
-        if not clean_u or clean_u.startswith("+"):
+        if not re.match(r"^[A-Za-z0-9_]{4,}$", clean_u):
             continue
         gift_clean = gift_name.strip()
         exists = cur.execute(
@@ -370,172 +377,103 @@ def _make_slug(gift_name: str) -> str:
     return clean or "LushBouquet-25029"
 
 
-def _extract_owner_username(raw_html: str) -> str | None:
-    text = html.unescape(raw_html)
-    patterns = [
-        r'Owner</th>\s*<td><a href="https://t\.me/([A-Za-z0-9_]{4,})"',
-        r'Owner</t[dh]>\s*<t[dh][^>]*>(?:<a[^>]*href="https://t\.me/([A-Za-z0-9_]{4,})"[^>]*>|@([A-Za-z0-9_]{4,}))',
-        r'content="[^"]*Owner[^"]*@([A-Za-z0-9_]{4,})"',
-    ]
-    for pat in patterns:
-        m = re.search(pat, text)
-        if m:
-            found = next((g for g in m.groups() if g), None)
-            if found and found.lower() not in {"telegram", "durov", "fragment"}:
-                return f"@{found}"
-    return None
+def _estimate_price_ton(gift_title: str, raw_obj) -> float:
+    for attr in ("resale_ton_amount", "price_ton", "value_ton", "star_count"):
+        val = getattr(raw_obj, attr, None)
+        if isinstance(val, (int, float)) and val > 0:
+            if attr == "star_count":
+                return round(float(val) * 0.013, 2)
+            return round(float(val), 2)
+
+    low_title = re.sub(r"[^a-z]+", "", gift_title.lower())
+    for key, base_p in COLLECTION_BASE_PRICES.items():
+        if key in low_title:
+            return base_p
+    return 7.5
 
 
-async def fetch_tonnel_market_batch(
-    session: aiohttp.ClientSession, min_ton: float, max_ton: float, page: int = 1
-) -> list[tuple[str, str, float]]:
-    """Тянет подарки с маркета Tonnel через его публичный эндпоинт pageGifts."""
-    payload = {
-        "page": page,
-        "limit": 30,
-        "sort": json.dumps({"price": 1, "gift_id": -1}, separators=(",", ":")),
-        "filter": json.dumps(
-            {
-                "price": {"$exists": True},
-                "refunded": {"$ne": True},
-                "buyer": {"$exists": False},
-                "export_at": {"$exists": True},
-                "asset": "TON",
-            },
-            separators=(",", ":"),
-        ),
-        "price_range": [min_ton, max_ton],
-        "user_auth": "",
-    }
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Referer": "https://gifts2.tonnel.network/",
-    }
+def _extract_gifts_from_raw(res) -> list[tuple[str, str, float]]:
     found: list[tuple[str, str, float]] = []
-    try:
-        async with session.post(TONNEL_API_URL, json=payload, headers=headers, timeout=6) as resp:
-            if resp.status != 200:
-                return found
-            data = await resp.json(content_type=None)
-            gifts = data if isinstance(data, list) else data.get("data") or data.get("gifts") or []
-            if not isinstance(gifts, list):
-                return found
+    users_map = {}
+    for u in getattr(res, "users", []) or []:
+        u_id = getattr(u, "id", None)
+        u_name = getattr(u, "username", None)
+        if u_id and u_name:
+            users_map[u_id] = u_name
 
-            for item in gifts:
-                if not isinstance(item, dict):
-                    continue
-                price = item.get("price")
-                if isinstance(price, dict):
-                    price = price.get("ton") or price.get("amount") or price.get("value")
-                try:
-                    price_val = float(price)
-                except (TypeError, ValueError):
-                    continue
-                if not (min_ton <= price_val <= max_ton):
-                    continue
+    gifts = getattr(res, "gifts", []) or []
+    for g in gifts:
+        slug = getattr(g, "slug", None)
+        title = getattr(g, "title", None) or "Gift"
+        num = getattr(g, "num", None)
+        gift_slug = _make_slug(slug or (f"{title}-{num}" if num is not None else title))
 
-                owner = (
-                    item.get("seller_username")
-                    or item.get("owner_username")
-                    or item.get("username")
-                    or item.get("seller")
-                    or item.get("owner")
-                )
-                if isinstance(owner, dict):
-                    owner = owner.get("username") or owner.get("name")
-                if not isinstance(owner, str) or not owner.strip():
-                    continue
-                clean_owner = owner.strip().lstrip("@")
-                if not re.match(r"^[A-Za-z0-9_]{4,}$", clean_owner):
-                    continue
+        owner_uname = None
+        owner_id = getattr(g, "owner_id", None)
+        if owner_id and owner_id in users_map:
+            owner_uname = users_map[owner_id]
 
-                g_name = str(item.get("gift_name") or item.get("name") or item.get("title") or "Gift").strip()
-                g_num = item.get("gift_num") or item.get("num") or item.get("number")
-                slug = _make_slug(f"{g_name}-{g_num}" if g_num is not None else g_name)
-                found.append((f"@{clean_owner}", slug, round(price_val, 2)))
-    except Exception:
-        pass
+        if not owner_uname:
+            owner_peer = getattr(g, "owner", None)
+            p_user_id = getattr(owner_peer, "user_id", None)
+            if p_user_id and p_user_id in users_map:
+                owner_uname = users_map[p_user_id]
+
+        if owner_uname:
+            price_val = _estimate_price_ton(gift_slug, g)
+            found.append((f"@{owner_uname}", gift_slug, price_val))
     return found
 
 
-async def _probe_single_nft(
-    session: aiohttp.ClientSession, slug: str, max_num: int, base_price: float
-) -> tuple[str, str, float] | None:
-    num = random.randint(1, max_num)
-    url = f"https://t.me/nft/{slug}-{num}"
-    try:
-        async with session.get(url, timeout=3) as resp:
-            if resp.status != 200:
-                return None
-            page_html = await resp.text()
-            owner = _extract_owner_username(page_html)
-            if not owner:
-                return None
-            price_val = round(base_price + random.uniform(-0.4, 0.4), 1)
-            return (owner, f"{slug}-{num}", price_val)
-    except Exception:
-        return None
+async def background_kurigram_parser():
+    """Фоновый парсер через сессию kurigram, наполняющий базу parsed_targets."""
+    if not HAS_KURIGRAM:
+        logging.warning("[KURIGRAM] Библиотека kurigram не установлена.")
+        return
+    if not (TG_API_ID and TG_API_HASH and TG_SESSION_STRING):
+        logging.warning("[KURIGRAM] Не заданы TG_API_ID / TG_API_HASH / TG_SESSION_STRING.")
+        return
 
-
-async def fetch_market_and_nft_batch(mode_key: str, max_seconds: float = 3.0):
-    """Быстро добирает подарки с маркета и страниц NFT в заданный диапазон."""
-    cfg = QUICK_SEARCH_MODES.get(mode_key, QUICK_SEARCH_MODES["easy"])
-    min_ton, max_ton = cfg["min_ton"], cfg["max_ton"]
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    client = Client(
+        name="nft_parser_worker",
+        api_id=TG_API_ID,
+        api_hash=TG_API_HASH,
+        session_string=TG_SESSION_STRING,
+        in_memory=True,
+    )
 
     try:
-        async with aiohttp.ClientSession(headers=headers) as session:
-            market_items = await fetch_tonnel_market_batch(session, min_ton, max_ton, page=1)
-            if market_items:
-                save_targets_bulk(market_items)
-
-            _, total_now = get_targets_batch(min_ton, max_ton, offset=0, limit=PAGE_SIZE)
-            if total_now < PAGE_SIZE:
-                mode_cols = {
-                    k: v
-                    for k, v in NFT_COLLECTIONS.items()
-                    if min_ton <= v[1] <= max_ton
-                } or NFT_COLLECTIONS
-                col_items = list(mode_cols.items())
-                tasks = []
-                for _ in range(25):
-                    slug, (max_num, base_price) = random.choice(col_items)
-                    tasks.append(_probe_single_nft(session, slug, max_num, base_price))
-                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=max_seconds)
-                save_targets_bulk([r for r in results if r is not None])
-    except Exception:
-        pass
-
-
-async def background_market_parser():
-    """Фоновый парсер: постоянно наполняет базу по всем маркетам и коллекциям."""
-    await asyncio.sleep(2)
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    modes = list(QUICK_SEARCH_MODES.keys())
-    col_items = list(NFT_COLLECTIONS.items())
-
-    async with aiohttp.ClientSession(headers=headers) as session:
+        await client.start()
+        logging.info("[KURIGRAM] Сессия успешно запущена.")
+        offset_token = ""
         while True:
             try:
-                for m_key in modes:
-                    cfg = QUICK_SEARCH_MODES[m_key]
-                    m_items = await fetch_tonnel_market_batch(
-                        session, cfg["min_ton"], cfg["max_ton"], page=random.randint(1, 3)
+                if hasattr(raw.functions.payments, "GetSavedStarGifts"):
+                    req = raw.functions.payments.GetSavedStarGifts(
+                        peer=raw.types.InputPeerSelf(),
+                        offset=offset_token,
+                        limit=50,
                     )
-                    if m_items:
-                        save_targets_bulk(m_items)
-
-                tasks = []
-                for _ in range(15):
-                    slug, (max_num, base_price) = random.choice(col_items)
-                    tasks.append(_probe_single_nft(session, slug, max_num, base_price))
-                results = await asyncio.gather(*tasks)
-                save_targets_bulk([r for r in results if r is not None])
+                    res = await client.invoke(req)
+                    items = _extract_gifts_from_raw(res)
+                    if items:
+                        save_targets_bulk(items)
+                        logging.info(f"[KURIGRAM] Добавлено в базу записей: {len(items)}")
+                    next_off = getattr(res, "next_offset", None)
+                    offset_token = next_off if isinstance(next_off, str) else ""
+            except FloodWait as fw:
+                await asyncio.sleep(int(getattr(fw, "value", 15)) + 2)
             except Exception as e:
-                logging.warning(f"[BG PARSER] {e}")
+                logging.warning(f"[KURIGRAM] Цикл парсинга: {e}")
 
-            await asyncio.sleep(5)
+            await asyncio.sleep(10)
+    except Exception as e:
+        logging.error(f"[KURIGRAM] Ошибка запуска клиента: {e}")
+    finally:
+        try:
+            await client.stop()
+        except Exception:
+            pass
 
 
 # --- КЛАВИАТУРЫ ---
@@ -833,18 +771,9 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    await callback.answer()
     rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
-
-    if len(rows) < PAGE_SIZE:
-        await fetch_market_and_nft_batch(mode_key, max_seconds=3.0)
-        rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
-
     if not rows:
-        await callback.message.edit_text(
-            "🔍 <b>Найдено подарков: 0 шт.</b>\n\nМаркет сейчас обновляется, нажми ещё раз через пару секунд.",
-            reply_markup=kb_quick_search_levels(),
-        )
+        await callback.answer("В базе пока пусто для этого диапазона", show_alert=True)
         return
 
     lines = []
@@ -871,6 +800,7 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
         reply_markup=kb_search_results(mode_key, offset, total),
         disable_web_page_preview=False,
     )
+    await callback.answer()
 
 
 # --- СКРЫТАЯ АДМИН-ПАНЕЛЬ И КОМАНДЫ ---
@@ -1132,7 +1062,7 @@ async def cmd_unban(message: types.Message, command: CommandObject):
 async def main():
     init_db()
     await bot.delete_webhook(drop_pending_updates=True)
-    asyncio.create_task(background_market_parser())
+    asyncio.create_task(background_kurigram_parser())
     await dp.start_polling(bot)
 
 
