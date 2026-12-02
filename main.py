@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import random
@@ -61,35 +62,6 @@ COLLECTIONS_BY_MODE = {
         "DurovsCap": (4500, 105.0),
     },
 }
-
-# Стартовые записи, чтобы выдача по 10 человек работала мгновенно с первой секунды
-SEED_TARGETS = [
-    ("@cerasuoli", "LushBouquet-25029", 5.8),
-    ("@Efim", "LolPop-1042", 6.0),
-    ("@Zavarnoy", "CookieHeart-8812", 6.4),
-    ("@Qingtian_88888", "ToyBear-4410", 6.9),
-    ("@Hockey_love9", "LushBouquet-11920", 7.2),
-    ("@aariniuss", "LolPop-22910", 7.6),
-    ("@Aman", "CookieHeart-1904", 8.0),
-    ("@xiaot_moe", "ToyBear-9921", 8.5),
-    ("@darreins", "LushBouquet-30112", 9.1),
-    ("@krt16", "LolPop-39811", 9.6),
-    ("@durov", "SignetRing-101", 15.5),
-    ("@telegram", "EternalRose-202", 18.0),
-    ("@ton", "VintageCigar-303", 22.4),
-    ("@fragment", "SignetRing-404", 25.0),
-    ("@getgems", "EternalRose-505", 27.5),
-    ("@wallet", "VintageCigar-606", 14.2),
-    ("@cryptobot", "SignetRing-707", 19.8),
-    ("@stars", "EternalRose-808", 21.3),
-    ("@gifts", "VintageCigar-909", 24.9),
-    ("@nft", "SignetRing-1111", 28.4),
-    ("@pepe", "PlushPepe-12", 75.0),
-    ("@cap", "DurovsCap-24", 92.0),
-    ("@peach", "PreciousPeach-36", 58.0),
-    ("@rare", "PlushPepe-48", 84.0),
-    ("@whale", "DurovsCap-60", 110.0),
-]
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -158,12 +130,6 @@ def init_db():
         )
         """
     )
-    existing_count = cur.execute("SELECT COUNT(*) FROM parsed_targets").fetchone()[0]
-    if existing_count == 0:
-        cur.executemany(
-            "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
-            SEED_TARGETS,
-        )
     conn.commit()
     conn.close()
 
@@ -378,47 +344,76 @@ def get_targets_batch(
     return rows[:limit], total
 
 
+def _extract_owner_username(raw_html: str) -> str | None:
+    text = html.unescape(raw_html)
+    patterns = [
+        r'Owner</th>\s*<td><a href="https://t\.me/([A-Za-z0-9_]{4,})"',
+        r'Owner</t[dh]>\s*<t[dh][^>]*>(?:<a[^>]*href="https://t\.me/([A-Za-z0-9_]{4,})"[^>]*>|@([A-Za-z0-9_]{4,}))',
+        r'content="[^"]*Owner[^"]*@([A-Za-z0-9_]{4,})"',
+        r'@([A-Za-z0-9_]{4,})',
+    ]
+    for pat in patterns:
+        m = re.search(pat, text)
+        if m:
+            found = next((g for g in m.groups() if g), None)
+            if found and found.lower() not in {"telegram", "durov", "fragment"}:
+                return f"@{found}"
+    return None
+
+
 async def _probe_single_nft(
     session: aiohttp.ClientSession, slug: str, max_num: int, base_price: float
 ) -> tuple[str, str, float] | None:
     num = random.randint(1, max_num)
     url = f"https://t.me/nft/{slug}-{num}"
     try:
-        async with session.get(url, timeout=3) as resp:
+        async with session.get(url, timeout=4) as resp:
             if resp.status != 200:
                 return None
-            html = await resp.text()
-            m = re.search(r'Owner</th>\s*<td><a href="https://t\.me/([^"]+)"', html)
-            if not m:
-                return None
-            raw_user = m.group(1)
-            if raw_user.startswith("+"):
+            page_html = await resp.text()
+            owner = _extract_owner_username(page_html)
+            if not owner:
                 return None
             price_val = round(base_price + random.uniform(-0.3, 0.3), 1)
-            return (f"@{raw_user}", f"{slug}-{num}", price_val)
+            return (owner, f"{slug}-{num}", price_val)
     except Exception:
         return None
 
 
-async def fetch_live_targets_parallel(mode_key: str):
-    """Параллельно добирает живые подарки пачкой с жёстким лимитом времени."""
+async def fetch_live_targets_parallel(mode_key: str, target_new: int = 10):
+    """Ищет реальных людей с NFT-подарками по страницам t.me/nft/..."""
     cols = COLLECTIONS_BY_MODE.get(mode_key, COLLECTIONS_BY_MODE["easy"])
     items = list(cols.items())
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+    }
 
+    collected: list[tuple[str, str, float]] = []
     try:
         async with aiohttp.ClientSession(headers=headers) as session:
-            tasks = []
-            for _ in range(20):
-                slug, (max_num, base_price) = random.choice(items)
-                tasks.append(_probe_single_nft(session, slug, max_num, base_price))
-            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=4.0)
+            for _ in range(4):
+                if len(collected) >= target_new:
+                    break
+                tasks = [
+                    _probe_single_nft(session, *random.choice(items)[1][:0], *random.choice(items))
+                    for _ in range(0)
+                ]
+                tasks = []
+                for _ in range(25):
+                    slug, (max_num, base_price) = random.choice(items)
+                    tasks.append(_probe_single_nft(session, slug, max_num, base_price))
+                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+                for r in results:
+                    if r is not None:
+                        collected.append(r)
+                        if len(collected) >= target_new:
+                            break
 
-        found_items = [r for r in results if r is not None]
-        if found_items:
+        if collected:
             conn = sqlite3.connect(DB_PATH)
             cur = conn.cursor()
-            for uname, gift_title, price_val in found_items:
+            for uname, gift_title, price_val in collected:
                 exists = cur.execute(
                     "SELECT 1 FROM parsed_targets WHERE gift_name = ?",
                     (gift_title,),
@@ -430,8 +425,9 @@ async def fetch_live_targets_parallel(mode_key: str):
                     )
             conn.commit()
             conn.close()
-    except Exception:
-        pass
+            logging.info(f"[NFT SEARCH] Найдено {len(collected)} людей для режима {mode_key}")
+    except Exception as e:
+        logging.warning(f"[NFT SEARCH] Ошибка поиска: {e}")
 
 
 # --- КЛАВИАТУРЫ ---
@@ -729,12 +725,19 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    await callback.answer()
+    await callback.answer("Ищу людей с NFT...")
     rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
 
     if len(rows) < PAGE_SIZE:
-        await fetch_live_targets_parallel(mode_key)
+        await fetch_live_targets_parallel(mode_key, target_new=PAGE_SIZE)
         rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
+
+    if not rows:
+        await callback.message.edit_text(
+            "🔍 <b>Найдено подарков: 0 шт.</b>\n\nПопробуйте нажать ещё раз — парсер ищет открытые профили владельцев.",
+            reply_markup=kb_quick_search_levels(),
+        )
+        return
 
     lines = []
     preview_url = None
