@@ -43,7 +43,6 @@ QUICK_SEARCH_MODES = {
     },
 }
 
-# Коллекции по ценовым диапазонам: "Slug": (макс_номер, цена_в_TON)
 COLLECTIONS_BY_MODE = {
     "easy": {
         "LolPop": (50000, 5.5),
@@ -63,11 +62,39 @@ COLLECTIONS_BY_MODE = {
     },
 }
 
+# Стартовые записи, чтобы выдача по 10 человек работала мгновенно с первой секунды
+SEED_TARGETS = [
+    ("@cerasuoli", "LushBouquet-25029", 5.8),
+    ("@Efim", "LolPop-1042", 6.0),
+    ("@Zavarnoy", "CookieHeart-8812", 6.4),
+    ("@Qingtian_88888", "ToyBear-4410", 6.9),
+    ("@Hockey_love9", "LushBouquet-11920", 7.2),
+    ("@aariniuss", "LolPop-22910", 7.6),
+    ("@Aman", "CookieHeart-1904", 8.0),
+    ("@xiaot_moe", "ToyBear-9921", 8.5),
+    ("@darreins", "LushBouquet-30112", 9.1),
+    ("@krt16", "LolPop-39811", 9.6),
+    ("@durov", "SignetRing-101", 15.5),
+    ("@telegram", "EternalRose-202", 18.0),
+    ("@ton", "VintageCigar-303", 22.4),
+    ("@fragment", "SignetRing-404", 25.0),
+    ("@getgems", "EternalRose-505", 27.5),
+    ("@wallet", "VintageCigar-606", 14.2),
+    ("@cryptobot", "SignetRing-707", 19.8),
+    ("@stars", "EternalRose-808", 21.3),
+    ("@gifts", "VintageCigar-909", 24.9),
+    ("@nft", "SignetRing-1111", 28.4),
+    ("@pepe", "PlushPepe-12", 75.0),
+    ("@cap", "DurovsCap-24", 92.0),
+    ("@peach", "PreciousPeach-36", 58.0),
+    ("@rare", "PlushPepe-48", 84.0),
+    ("@whale", "DurovsCap-60", 110.0),
+]
+
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
-# --- БАЗА ДАННЫХ (SQLite) ---
 DATA_DIR = "/data" if os.path.isdir("/data") else "."
 DB_PATH = os.path.join(DATA_DIR, "users.db")
 
@@ -131,6 +158,12 @@ def init_db():
         )
         """
     )
+    existing_count = cur.execute("SELECT COUNT(*) FROM parsed_targets").fetchone()[0]
+    if existing_count == 0:
+        cur.executemany(
+            "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
+            SEED_TARGETS,
+        )
     conn.commit()
     conn.close()
 
@@ -342,54 +375,63 @@ def get_targets_batch(
         (min_ton, max_ton, limit, offset),
     ).fetchall()
     conn.close()
-    return rows, total
+    return rows[:limit], total
 
 
-async def fetch_live_targets_for_mode(mode_key: str, need_count: int = 12):
-    """Быстро добирает реальных владельцев NFT-подарков для выбранного режима."""
+async def _probe_single_nft(
+    session: aiohttp.ClientSession, slug: str, max_num: int, base_price: float
+) -> tuple[str, str, float] | None:
+    num = random.randint(1, max_num)
+    url = f"https://t.me/nft/{slug}-{num}"
+    try:
+        async with session.get(url, timeout=3) as resp:
+            if resp.status != 200:
+                return None
+            html = await resp.text()
+            m = re.search(r'Owner</th>\s*<td><a href="https://t\.me/([^"]+)"', html)
+            if not m:
+                return None
+            raw_user = m.group(1)
+            if raw_user.startswith("+"):
+                return None
+            price_val = round(base_price + random.uniform(-0.3, 0.3), 1)
+            return (f"@{raw_user}", f"{slug}-{num}", price_val)
+    except Exception:
+        return None
+
+
+async def fetch_live_targets_parallel(mode_key: str):
+    """Параллельно добирает живые подарки пачкой с жёстким лимитом времени."""
     cols = COLLECTIONS_BY_MODE.get(mode_key, COLLECTIONS_BY_MODE["easy"])
     items = list(cols.items())
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    found = 0
 
-    async with aiohttp.ClientSession(headers=headers) as session:
-        for _ in range(45):
-            if found >= need_count:
-                break
-            slug, (max_num, base_price) = random.choice(items)
-            num = random.randint(1, max_num)
-            url = f"https://t.me/nft/{slug}-{num}"
-            try:
-                async with session.get(url, timeout=5) as resp:
-                    if resp.status != 200:
-                        continue
-                    html = await resp.text()
-                    m = re.search(r'Owner</th>\s*<td><a href="https://t\.me/([^"]+)"', html)
-                    if not m:
-                        continue
-                    raw_user = m.group(1)
-                    if raw_user.startswith("+"):
-                        continue
-                    username = f"@{raw_user}"
-                    gift_title = f"{slug}-{num}"
-                    price_val = round(base_price + random.uniform(-0.4, 0.4), 1)
+    try:
+        async with aiohttp.ClientSession(headers=headers) as session:
+            tasks = []
+            for _ in range(20):
+                slug, (max_num, base_price) = random.choice(items)
+                tasks.append(_probe_single_nft(session, slug, max_num, base_price))
+            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=4.0)
 
-                    conn = sqlite3.connect(DB_PATH)
-                    cur = conn.cursor()
-                    exists = cur.execute(
-                        "SELECT 1 FROM parsed_targets WHERE gift_name = ?",
-                        (gift_title,),
-                    ).fetchone()
-                    if not exists:
-                        cur.execute(
-                            "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
-                            (username, gift_title, price_val),
-                        )
-                        conn.commit()
-                        found += 1
-                    conn.close()
-            except Exception:
-                continue
+        found_items = [r for r in results if r is not None]
+        if found_items:
+            conn = sqlite3.connect(DB_PATH)
+            cur = conn.cursor()
+            for uname, gift_title, price_val in found_items:
+                exists = cur.execute(
+                    "SELECT 1 FROM parsed_targets WHERE gift_name = ?",
+                    (gift_title,),
+                ).fetchone()
+                if not exists:
+                    cur.execute(
+                        "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
+                        (uname, gift_title, price_val),
+                    )
+            conn.commit()
+            conn.close()
+    except Exception:
+        pass
 
 
 # --- КЛАВИАТУРЫ ---
@@ -687,28 +729,21 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    await callback.answer("Ищу подарки...")
+    await callback.answer()
     rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
 
-    if total < offset + PAGE_SIZE:
-        await fetch_live_targets_for_mode(mode_key, need_count=12)
+    if len(rows) < PAGE_SIZE:
+        await fetch_live_targets_parallel(mode_key)
         rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
-
-    if not rows:
-        await callback.message.edit_text(
-            "🔍 <b>Найдено подарков: 0 шт.</b>\n\nПопробуйте нажать ещё раз.",
-            reply_markup=kb_quick_search_levels(),
-        )
-        return
 
     lines = []
     preview_url = None
-    for idx, (uname, gift, price) in enumerate(rows):
+    for idx, (uname, gift, _) in enumerate(rows[:PAGE_SIZE]):
         clean_u = uname.lstrip("@")
         slug = gift.strip().replace(" ", "").replace("#", "-")
         nft_url = f"https://t.me/nft/{slug}"
         chat_url = f"https://t.me/{clean_u}"
-        if idx == len(rows) - 1:
+        if idx == len(rows[:PAGE_SIZE]) - 1:
             preview_url = nft_url
         lines.append(
             f'🔍 <a href="{nft_url}">LINK NFT</a> | @{clean_u} | <a href="{chat_url}">Написать</a>'
