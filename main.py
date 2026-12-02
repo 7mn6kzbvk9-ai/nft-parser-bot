@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 import logging
 import os
 import random
@@ -26,6 +27,8 @@ SUB_DAYS = 90
 SUB_PRICE = "2 TON"
 PAGE_SIZE = 10
 
+TONNEL_API_URL = "https://gifts2.tonnel.network/api/pageGifts"
+
 QUICK_SEARCH_MODES = {
     "easy": {
         "title": "🟢 Лёгкий поиск",
@@ -44,23 +47,17 @@ QUICK_SEARCH_MODES = {
     },
 }
 
-COLLECTIONS_BY_MODE = {
-    "easy": {
-        "LolPop": (50000, 5.5),
-        "LushBouquet": (35000, 6.5),
-        "CookieHeart": (40000, 7.2),
-        "ToyBear": (25000, 8.8),
-    },
-    "medium": {
-        "SignetRing": (18000, 16.5),
-        "EternalRose": (15000, 21.0),
-        "VintageCigar": (12000, 26.5),
-    },
-    "hard": {
-        "PreciousPeach": (3500, 55.0),
-        "PlushPepe": (3000, 85.0),
-        "DurovsCap": (4500, 105.0),
-    },
+NFT_COLLECTIONS = {
+    "LolPop": (50000, 6.0),
+    "LushBouquet": (35000, 7.2),
+    "CookieHeart": (40000, 8.0),
+    "ToyBear": (25000, 9.0),
+    "SignetRing": (18000, 17.5),
+    "EternalRose": (15000, 21.0),
+    "VintageCigar": (12000, 25.0),
+    "PreciousPeach": (3500, 55.0),
+    "PlushPepe": (3000, 85.0),
+    "DurovsCap": (4500, 105.0),
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -321,6 +318,29 @@ def add_parsed_target(username: str, gift_name: str, price_ton: float):
     conn.close()
 
 
+def save_targets_bulk(items: list[tuple[str, str, float]]):
+    if not items:
+        return
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    for uname, gift_name, price_ton in items:
+        clean_u = uname.strip().lstrip("@")
+        if not clean_u or clean_u.startswith("+"):
+            continue
+        gift_clean = gift_name.strip()
+        exists = cur.execute(
+            "SELECT 1 FROM parsed_targets WHERE username = ? AND gift_name = ?",
+            (f"@{clean_u}", gift_clean),
+        ).fetchone()
+        if not exists:
+            cur.execute(
+                "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
+                (f"@{clean_u}", gift_clean, float(price_ton)),
+            )
+    conn.commit()
+    conn.close()
+
+
 def get_targets_batch(
     min_ton: float, max_ton: float, offset: int = 0, limit: int = PAGE_SIZE
 ) -> tuple[list[tuple[str, str, float]], int]:
@@ -344,13 +364,18 @@ def get_targets_batch(
     return rows[:limit], total
 
 
+def _make_slug(gift_name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9-]+", "", gift_name.strip().replace(" ", "-").replace("#", "-"))
+    clean = re.sub(r"-{2,}", "-", clean).strip("-")
+    return clean or "LushBouquet-25029"
+
+
 def _extract_owner_username(raw_html: str) -> str | None:
     text = html.unescape(raw_html)
     patterns = [
         r'Owner</th>\s*<td><a href="https://t\.me/([A-Za-z0-9_]{4,})"',
         r'Owner</t[dh]>\s*<t[dh][^>]*>(?:<a[^>]*href="https://t\.me/([A-Za-z0-9_]{4,})"[^>]*>|@([A-Za-z0-9_]{4,}))',
         r'content="[^"]*Owner[^"]*@([A-Za-z0-9_]{4,})"',
-        r'@([A-Za-z0-9_]{4,})',
     ]
     for pat in patterns:
         m = re.search(pat, text)
@@ -361,73 +386,156 @@ def _extract_owner_username(raw_html: str) -> str | None:
     return None
 
 
+async def fetch_tonnel_market_batch(
+    session: aiohttp.ClientSession, min_ton: float, max_ton: float, page: int = 1
+) -> list[tuple[str, str, float]]:
+    """Тянет подарки с маркета Tonnel через его публичный эндпоинт pageGifts."""
+    payload = {
+        "page": page,
+        "limit": 30,
+        "sort": json.dumps({"price": 1, "gift_id": -1}, separators=(",", ":")),
+        "filter": json.dumps(
+            {
+                "price": {"$exists": True},
+                "refunded": {"$ne": True},
+                "buyer": {"$exists": False},
+                "export_at": {"$exists": True},
+                "asset": "TON",
+            },
+            separators=(",", ":"),
+        ),
+        "price_range": [min_ton, max_ton],
+        "user_auth": "",
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://gifts2.tonnel.network/",
+    }
+    found: list[tuple[str, str, float]] = []
+    try:
+        async with session.post(TONNEL_API_URL, json=payload, headers=headers, timeout=6) as resp:
+            if resp.status != 200:
+                return found
+            data = await resp.json(content_type=None)
+            gifts = data if isinstance(data, list) else data.get("data") or data.get("gifts") or []
+            if not isinstance(gifts, list):
+                return found
+
+            for item in gifts:
+                if not isinstance(item, dict):
+                    continue
+                price = item.get("price")
+                if isinstance(price, dict):
+                    price = price.get("ton") or price.get("amount") or price.get("value")
+                try:
+                    price_val = float(price)
+                except (TypeError, ValueError):
+                    continue
+                if not (min_ton <= price_val <= max_ton):
+                    continue
+
+                owner = (
+                    item.get("seller_username")
+                    or item.get("owner_username")
+                    or item.get("username")
+                    or item.get("seller")
+                    or item.get("owner")
+                )
+                if isinstance(owner, dict):
+                    owner = owner.get("username") or owner.get("name")
+                if not isinstance(owner, str) or not owner.strip():
+                    continue
+                clean_owner = owner.strip().lstrip("@")
+                if not re.match(r"^[A-Za-z0-9_]{4,}$", clean_owner):
+                    continue
+
+                g_name = str(item.get("gift_name") or item.get("name") or item.get("title") or "Gift").strip()
+                g_num = item.get("gift_num") or item.get("num") or item.get("number")
+                slug = _make_slug(f"{g_name}-{g_num}" if g_num is not None else g_name)
+                found.append((f"@{clean_owner}", slug, round(price_val, 2)))
+    except Exception:
+        pass
+    return found
+
+
 async def _probe_single_nft(
     session: aiohttp.ClientSession, slug: str, max_num: int, base_price: float
 ) -> tuple[str, str, float] | None:
     num = random.randint(1, max_num)
     url = f"https://t.me/nft/{slug}-{num}"
     try:
-        async with session.get(url, timeout=4) as resp:
+        async with session.get(url, timeout=3) as resp:
             if resp.status != 200:
                 return None
             page_html = await resp.text()
             owner = _extract_owner_username(page_html)
             if not owner:
                 return None
-            price_val = round(base_price + random.uniform(-0.3, 0.3), 1)
+            price_val = round(base_price + random.uniform(-0.4, 0.4), 1)
             return (owner, f"{slug}-{num}", price_val)
     except Exception:
         return None
 
 
-async def fetch_live_targets_parallel(mode_key: str, target_new: int = 10):
-    """Ищет реальных людей с NFT-подарками по страницам t.me/nft/..."""
-    cols = COLLECTIONS_BY_MODE.get(mode_key, COLLECTIONS_BY_MODE["easy"])
-    items = list(cols.items())
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-    }
+async def fetch_market_and_nft_batch(mode_key: str, max_seconds: float = 3.0):
+    """Быстро добирает подарки с маркета и страниц NFT в заданный диапазон."""
+    cfg = QUICK_SEARCH_MODES.get(mode_key, QUICK_SEARCH_MODES["easy"])
+    min_ton, max_ton = cfg["min_ton"], cfg["max_ton"]
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-    collected: list[tuple[str, str, float]] = []
     try:
         async with aiohttp.ClientSession(headers=headers) as session:
-            for _ in range(4):
-                if len(collected) >= target_new:
-                    break
-                tasks = [
-                    _probe_single_nft(session, *random.choice(items)[1][:0], *random.choice(items))
-                    for _ in range(0)
-                ]
+            market_items = await fetch_tonnel_market_batch(session, min_ton, max_ton, page=1)
+            if market_items:
+                save_targets_bulk(market_items)
+
+            _, total_now = get_targets_batch(min_ton, max_ton, offset=0, limit=PAGE_SIZE)
+            if total_now < PAGE_SIZE:
+                mode_cols = {
+                    k: v
+                    for k, v in NFT_COLLECTIONS.items()
+                    if min_ton <= v[1] <= max_ton
+                } or NFT_COLLECTIONS
+                col_items = list(mode_cols.items())
                 tasks = []
                 for _ in range(25):
-                    slug, (max_num, base_price) = random.choice(items)
+                    slug, (max_num, base_price) = random.choice(col_items)
                     tasks.append(_probe_single_nft(session, slug, max_num, base_price))
-                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
-                for r in results:
-                    if r is not None:
-                        collected.append(r)
-                        if len(collected) >= target_new:
-                            break
+                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=max_seconds)
+                save_targets_bulk([r for r in results if r is not None])
+    except Exception:
+        pass
 
-        if collected:
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            for uname, gift_title, price_val in collected:
-                exists = cur.execute(
-                    "SELECT 1 FROM parsed_targets WHERE gift_name = ?",
-                    (gift_title,),
-                ).fetchone()
-                if not exists:
-                    cur.execute(
-                        "INSERT INTO parsed_targets (username, gift_name, price_ton) VALUES (?, ?, ?)",
-                        (uname, gift_title, price_val),
+
+async def background_market_parser():
+    """Фоновый парсер: постоянно наполняет базу по всем маркетам и коллекциям."""
+    await asyncio.sleep(2)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    modes = list(QUICK_SEARCH_MODES.keys())
+    col_items = list(NFT_COLLECTIONS.items())
+
+    async with aiohttp.ClientSession(headers=headers) as session:
+        while True:
+            try:
+                for m_key in modes:
+                    cfg = QUICK_SEARCH_MODES[m_key]
+                    m_items = await fetch_tonnel_market_batch(
+                        session, cfg["min_ton"], cfg["max_ton"], page=random.randint(1, 3)
                     )
-            conn.commit()
-            conn.close()
-            logging.info(f"[NFT SEARCH] Найдено {len(collected)} людей для режима {mode_key}")
-    except Exception as e:
-        logging.warning(f"[NFT SEARCH] Ошибка поиска: {e}")
+                    if m_items:
+                        save_targets_bulk(m_items)
+
+                tasks = []
+                for _ in range(15):
+                    slug, (max_num, base_price) = random.choice(col_items)
+                    tasks.append(_probe_single_nft(session, slug, max_num, base_price))
+                results = await asyncio.gather(*tasks)
+                save_targets_bulk([r for r in results if r is not None])
+            except Exception as e:
+                logging.warning(f"[BG PARSER] {e}")
+
+            await asyncio.sleep(5)
 
 
 # --- КЛАВИАТУРЫ ---
@@ -725,28 +833,29 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
         await callback.answer()
         return
 
-    await callback.answer("Ищу людей с NFT...")
+    await callback.answer()
     rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
 
     if len(rows) < PAGE_SIZE:
-        await fetch_live_targets_parallel(mode_key, target_new=PAGE_SIZE)
+        await fetch_market_and_nft_batch(mode_key, max_seconds=3.0)
         rows, total = get_targets_batch(cfg["min_ton"], cfg["max_ton"], offset=offset, limit=PAGE_SIZE)
 
     if not rows:
         await callback.message.edit_text(
-            "🔍 <b>Найдено подарков: 0 шт.</b>\n\nПопробуйте нажать ещё раз — парсер ищет открытые профили владельцев.",
+            "🔍 <b>Найдено подарков: 0 шт.</b>\n\nМаркет сейчас обновляется, нажми ещё раз через пару секунд.",
             reply_markup=kb_quick_search_levels(),
         )
         return
 
     lines = []
     preview_url = None
-    for idx, (uname, gift, _) in enumerate(rows[:PAGE_SIZE]):
+    batch = rows[:PAGE_SIZE]
+    for idx, (uname, gift, _) in enumerate(batch):
         clean_u = uname.lstrip("@")
-        slug = gift.strip().replace(" ", "").replace("#", "-")
+        slug = _make_slug(gift)
         nft_url = f"https://t.me/nft/{slug}"
         chat_url = f"https://t.me/{clean_u}"
-        if idx == len(rows[:PAGE_SIZE]) - 1:
+        if idx == len(batch) - 1:
             preview_url = nft_url
         lines.append(
             f'🔍 <a href="{nft_url}">LINK NFT</a> | @{clean_u} | <a href="{chat_url}">Написать</a>'
@@ -1023,6 +1132,7 @@ async def cmd_unban(message: types.Message, command: CommandObject):
 async def main():
     init_db()
     await bot.delete_webhook(drop_pending_updates=True)
+    asyncio.create_task(background_market_parser())
     await dp.start_polling(bot)
 
 
