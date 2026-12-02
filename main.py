@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 import sqlite3
 from datetime import datetime, timedelta
 
@@ -10,9 +9,9 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-# --- НАСТРОЙКИ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ ---
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0").strip())
+# --- НАСТРОЙКИ ---
+BOT_TOKEN = "9299103380:AAHFSPfy_GN83AyNIZ5Qm2RebYfmovrTMKo"
+ADMIN_ID = 5981570909
 
 WALLET_ADDRESS = "UQD5xHUqraUnBavUz-l5PEySxw3GVj29zgL5eFCjY7LCkRJ6"
 ADMIN_USERNAME = "fr7gment"
@@ -192,122 +191,3 @@ TEXT_MAIN_MENU = (
 async def cmd_start(message: types.Message):
     user = message.from_user
     register_user(user.id, user.username)
-    active, _ = has_active_sub(user.id)
-
-    if active:
-        await message.answer(TEXT_MAIN_MENU, reply_markup=kb_main_menu())
-    else:
-        await message.answer(TEXT_START_UNPAID, reply_markup=kb_welcome_pay())
-
-
-@dp.callback_query(F.data == "back_start")
-async def cb_back_start(callback: types.CallbackQuery):
-    await callback.message.edit_text(TEXT_START_UNPAID, reply_markup=kb_welcome_pay())
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "pay_menu")
-async def cb_pay_menu(callback: types.CallbackQuery):
-    await callback.message.edit_text(TEXT_PAY_DETAILS, reply_markup=kb_payment_details())
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "paid_confirm")
-async def cb_paid_confirm(callback: types.CallbackQuery):
-    user = callback.from_user
-    await callback.message.edit_text(TEXT_PAID_CONFIRM, reply_markup=kb_write_admin())
-    await callback.answer("Заявка отправлена администратору!")
-
-    if ADMIN_ID:
-        uname = f"@{user.username}" if user.username else "без юзернейма"
-        notify_text = (
-            "<b>🔔 Новая заявка на проверку оплаты!</b>\n\n"
-            f"👤 Пользователь: {uname}\n"
-            f"🆔 ID: <code>{user.id}</code>\n\n"
-            f"Чтобы выдать подписку на 3 месяца, отправьте боту команду:\n"
-            f"<code>/give {user.id}</code>"
-        )
-        try:
-            await bot.send_message(ADMIN_ID, notify_text)
-        except Exception as e:
-            logging.error(f"Не удалось отправить уведомление админу: {e}")
-
-
-# --- КНОПКИ ГЛАВНОГО МЕНЮ (С ПРОВЕРКОЙ ПОДПИСКИ) ---
-@dp.callback_query(F.data.startswith("menu_"))
-async def cb_main_menu_actions(callback: types.CallbackQuery):
-    user_id = callback.from_user.id
-    active, until_str = has_active_sub(user_id)
-
-    if not active:
-        await callback.message.edit_text(
-            "❌ <b>Срок вашей подписки истёк или доступ не оплачен.</b>\n\n"
-            "Оформите подписку на 3 месяца (2 TON), чтобы пользоваться парсером:",
-            reply_markup=kb_welcome_pay(),
-        )
-        await callback.answer()
-        return
-
-    action = callback.data
-
-    if action == "menu_profile":
-        await callback.answer()
-        await callback.message.answer(
-            f"<b>👤 Ваш профиль</b>\n\n"
-            f"🆔 Ваш ID: <code>{user_id}</code>\n"
-            f"💎 Статус подписки: <b>Активна</b>\n"
-            f"⏳ Действует до: <b>{until_str}</b>"
-        )
-    elif action == "menu_quick":
-        await callback.answer("Раздел «Быстрый поиск» готов к подключению логики парсера!", show_alert=True)
-    elif action == "menu_filters":
-        await callback.answer("Раздел «По фильтрам» готов к подключению логики парсера!", show_alert=True)
-    elif action == "menu_block":
-        await callback.answer("Раздел «Блокировка» готов к подключению!", show_alert=True)
-    elif action == "menu_ref":
-        bot_info = await bot.get_me()
-        ref_link = f"https://t.me/{bot_info.username}?start={user_id}"
-        await callback.answer()
-        await callback.message.answer(
-            f"<b>🔗 Реферальная система</b>\n\n"
-            f"Ваша персональная ссылка для приглашений:\n"
-            f"<code>{ref_link}</code>"
-        )
-
-
-# --- АДМИН-КОМАНДЫ ---
-@dp.message(Command("give"))
-async def cmd_give_sub(message: types.Message, command: CommandObject):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    if not command.args or not command.args.strip().isdigit():
-        await message.answer("⚠️ Использование: <code>/give 123456789</code> (укажите цифровой ID пользователя)")
-        return
-
-    target_id = int(command.args.strip())
-    until_str = grant_sub(target_id, SUB_DAYS)
-
-    await message.answer(
-        f"✅ Подписка на <b>{SUB_DAYS} дней</b> выдана пользователю <code>{target_id}</code>.\n"
-        f"Активна до: <b>{until_str}</b>"
-    )
-
-    try:
-        await bot.send_message(
-            target_id,
-            "<b>🎉 Оплата подтверждена!</b>\n\n"
-            f"Ваша подписка на <b>3 месяца</b> активирована (до <b>{until_str}</b>).\n"
-            "Нажмите /start, чтобы открыть меню парсера!",
-        )
-    except Exception:
-        await message.answer("ℹ️ Доступ выдан в базе, но личное сообщение юзеру отправить не удалось.")
-
-
-@dp.message(Command("del"))
-async def cmd_del_sub(message: types.Message, command: CommandObject):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    if not command.args or not command.args.strip().isdigit():
-        await message.answer("⚠️ Использование: <code>/del 123456
