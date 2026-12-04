@@ -1,23 +1,4 @@
-"""
-Live-трекер лотов NFT-подарков (вместо парсера владельцев).
-
-Что делает:
-  * следит за новыми лотами на продажу и присылает их подписчикам в реальном времени;
-  * в сообщении: подарок, @продавец, цена, площадка, атрибуты, кнопки «Написать» / «NFT»;
-  * у каждого пользователя свои фильтры: цена от/до и коллекции;
-  * подписка, промокоды, бан, админ-команды сохранены.
-
-Источники лотов (включаются переменными окружения):
-  1) Telegram Market через ваш аккаунт (Telethon): TG_API_ID + TG_API_HASH
-  2) Любой JSON-эндпоинт с лотами: LISTINGS_URL (Portals/MRKT и т.п.)
-
-ВАЖНО: источники написаны по документации/памяти и НЕ проверялись на живых данных.
-После запуска выполните /debug_source (админ) и посмотрите, что реально приходит.
-
-Установка:  pip install aiogram aiohttp telethon
-"""
-
-import asyncio
+\import asyncio
 import html
 import json
 import logging
@@ -51,17 +32,98 @@ ADMIN_USERNAME = "fr7gment"
 SUB_DAYS = 90
 SUB_PRICE = "2 TON"
 
-# Источник 1: Telegram Market через аккаунт (Telethon)
-TG_API_ID = int(os.getenv("TG_API_ID", "0") or 0)
-TG_API_HASH = os.getenv("TG_API_HASH", "")
-TG_SESSION = os.getenv("TG_SESSION", "tracker_session")
+# Источник 1: Telegram Market (MTProto / Telethon)
+TG_API_ID = int(os.getenv("TG_API_ID", "34179851") or 0)
+TG_API_HASH = os.getenv("TG_API_HASH", "51327bc162bfa3b527719d62654f284f").strip()
+TG_SESSION = os.getenv("TG_SESSION", "tracker_session").strip()
 
-# Источник 2: свой JSON-эндпоинт с лотами
-LISTINGS_URL = os.getenv("LISTINGS_URL", "")
-LISTINGS_PROXY = os.getenv("LISTINGS_PROXY", "") or None
+# Источник 2: дополнительный JSON-эндпоинт с лотами (необязательно)
+LISTINGS_URL = os.getenv("LISTINGS_URL", "").strip()
+LISTINGS_PROXY = os.getenv("LISTINGS_PROXY", "").strip() or None
 
-POLL_DELAY = float(os.getenv("POLL_DELAY", "5"))  # пауза между циклами опроса, сек
+POLL_DELAY = float(os.getenv("POLL_DELAY", "5"))
 MAX_PRICE_DEFAULT = 100000.0
+COLS_PER_PAGE = 14
+
+ALL_COLLECTIONS = [
+    "Plush Pepe",
+    "Durov's Cap",
+    "Precious Peach",
+    "Astral Shard",
+    "Eternal Rose",
+    "Signet Ring",
+    "Vintage Cigar",
+    "Toy Bear",
+    "Cookie Heart",
+    "Lol Pop",
+    "Diamond Ring",
+    "Loot Bag",
+    "Santa Hat",
+    "Spiced Wine",
+    "Jelly Bunny",
+    "Perfume Bottle",
+    "Berry Box",
+    "Magic Potion",
+    "Kissed Frog",
+    "Hex Pot",
+    "Evil Eye",
+    "Sharp Tongue",
+    "Trapped Heart",
+    "Skull Flower",
+    "Scared Cat",
+    "Spy Agaric",
+    "Homemade Cake",
+    "Genie Lamp",
+    "Lunar Snake",
+    "Party Sparkler",
+    "Jester Hat",
+    "Witch Hat",
+    "Hanging Star",
+    "Love Candle",
+    "Desk Calendar",
+    "Jingle Bells",
+    "Snow Mittens",
+    "Voodoo Doll",
+    "Mad Pumpkin",
+    "Hypno Lollipop",
+    "B-Day Candle",
+    "Bunny Muffin",
+    "Flying Broom",
+    "Crystal Ball",
+    "Eternal Candle",
+    "Swiss Watch",
+    "Ginger Cookie",
+    "Mini Oscar",
+    "Ion Gem",
+    "Star Notepad",
+    "Love Potion",
+    "Sakura Flower",
+    "Sleigh Bell",
+    "Top Hat",
+    "Record Player",
+    "Winter Wreath",
+    "Snow Globe",
+    "Electric Skull",
+    "Tama Gadget",
+    "Candy Cane",
+    "Neko Helmet",
+    "Jack-in-the-Box",
+    "Easter Egg",
+    "Bonded Ring",
+    "Pet Snake",
+    "Snake Box",
+    "Xmas Stocking",
+    "Big Year",
+    "Holiday Drink",
+    "Gem Signet",
+    "Light Sword",
+    "Restless Jar",
+    "Nail Bracelet",
+    "Heart Locket",
+    "Lush Bouquet",
+    "Bow Tie",
+    "Heroic Helmet",
+]
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -71,6 +133,7 @@ DATA_DIR = "/data" if os.path.isdir("/data") else "."
 DB_PATH = os.path.join(DATA_DIR, "tracker.db")
 
 SOURCES: list = []
+KNOWN_COLLECTIONS: list[str] = list(ALL_COLLECTIONS)
 
 
 class FilterStates(StatesGroup):
@@ -224,6 +287,22 @@ def get_prefs(user_id: int) -> dict:
     return {"live": row[0], "min": row[1], "max": row[2], "cols": row[3] or ""}
 
 
+def get_selected_cols(user_id: int) -> list[str]:
+    raw = get_prefs(user_id)["cols"]
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+def set_selected_cols(user_id: int, cols: list[str]):
+    seen = set()
+    clean = []
+    for c in cols:
+        key = _norm(c)
+        if key and key not in seen:
+            seen.add(key)
+            clean.append(c.strip())
+    db("UPDATE users SET collections=? WHERE user_id=?", (", ".join(clean), user_id))
+
+
 def mark_new(keys: list[str]) -> set[str]:
     """Записывает ключи лотов и возвращает те, которых раньше не было."""
     new: set[str] = set()
@@ -236,7 +315,6 @@ def mark_new(keys: list[str]) -> set[str]:
             )
             if cur.rowcount:
                 new.add(k)
-        # чистим старое (старше 14 дней)
         conn.execute("DELETE FROM seen_listings WHERE ts < ?", (now - 14 * 86400,))
         conn.commit()
     finally:
@@ -262,6 +340,17 @@ def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
+def _register_collection_name(title: str):
+    clean = (title or "").strip()
+    if not clean:
+        return
+    norm_new = _norm(clean)
+    if not norm_new:
+        return
+    if not any(_norm(x) == norm_new for x in KNOWN_COLLECTIONS):
+        KNOWN_COLLECTIONS.append(clean)
+
+
 def matches(l: Listing, prefs: dict) -> bool:
     cols = [_norm(c) for c in prefs["cols"].split(",") if _norm(c)]
     if cols:
@@ -271,7 +360,7 @@ def matches(l: Listing, prefs: dict) -> bool:
     no_price_filter = prefs["min"] <= 0 and prefs["max"] >= MAX_PRICE_DEFAULT
     if l.price_ton is not None:
         return prefs["min"] <= l.price_ton <= prefs["max"]
-    return no_price_filter  # лоты в звёздах/без цены только если фильтр по цене не задан
+    return no_price_filter
 
 
 class TelegramResaleSource:
@@ -289,6 +378,10 @@ class TelegramResaleSource:
 
         res = await self.client(functions.payments.GetStarGiftsRequest(hash=0))
         gifts = getattr(res, "gifts", []) or []
+        for g in gifts:
+            title = getattr(g, "title", "") or ""
+            if title:
+                _register_collection_name(title)
         self.gift_ids = [
             g.id for g in gifts if getattr(g, "availability_resale", 0)
         ] or [g.id for g in gifts]
@@ -303,14 +396,18 @@ class TelegramResaleSource:
             u = users.get(getattr(owner, "user_id", None))
             username = ""
             if u:
-                username = getattr(u, "username", None) or next(
-                    (
-                        x.username
-                        for x in (getattr(u, "usernames", None) or [])
-                        if getattr(x, "active", True)
-                    ),
-                    "",
-                ) or ""
+                username = (
+                    getattr(u, "username", None)
+                    or next(
+                        (
+                            x.username
+                            for x in (getattr(u, "usernames", None) or [])
+                            if getattr(x, "active", True)
+                        ),
+                        "",
+                    )
+                    or ""
+                )
             ton = stars = None
             for a in getattr(g, "resell_amount", None) or []:
                 amt = getattr(a, "amount", 0)
@@ -321,14 +418,17 @@ class TelegramResaleSource:
             if stars is None and getattr(g, "resell_stars", None):
                 stars = int(g.resell_stars)
             slug = getattr(g, "slug", "") or ""
+            title = getattr(g, "title", "") or "Gift"
+            _register_collection_name(title)
             attrs = [
-                a.name for a in (getattr(g, "attributes", None) or [])
+                a.name
+                for a in (getattr(g, "attributes", None) or [])
                 if getattr(a, "name", None)
             ]
             out.append(
                 Listing(
                     key=f"tg:{slug or g.id}:{ton or stars}",
-                    title=getattr(g, "title", "") or "Gift",
+                    title=title,
                     number=str(getattr(g, "num", "") or ""),
                     seller=username,
                     price_ton=ton,
@@ -391,7 +491,7 @@ class TelegramResaleSource:
 
 
 class HttpSource:
-    """Любой JSON-эндпоинт с лотами. Поля подбираются по типичным названиям."""
+    """Любой JSON-эндпоинт с лотами."""
 
     name = "HTTP"
 
@@ -424,13 +524,16 @@ class HttpSource:
                 continue
             owner = it.get("owner") or it.get("seller")
             seller = (
-                it.get("seller_username") or it.get("sellerUsername")
-                or it.get("ownerUsername") or it.get("username")
+                it.get("seller_username")
+                or it.get("sellerUsername")
+                or it.get("ownerUsername")
+                or it.get("username")
                 or (owner.get("username") if isinstance(owner, dict) else owner)
                 or ""
             )
             seller = str(seller).replace("t.me/", "").lstrip("@")
             title = str(it.get("name") or it.get("title") or it.get("giftName") or "Gift")
+            _register_collection_name(title)
             num = str(it.get("number") or it.get("giftNumber") or it.get("num") or "")
             slug = str(it.get("slug") or "") or (
                 re.sub(r"[^A-Za-z0-9]", "", title) + (f"-{num}" if num else "")
@@ -472,7 +575,10 @@ class HttpSource:
             return f"HTTP: статус {status}"
         items = self._items(data)
         sample = json.dumps(items[0], ensure_ascii=False)[:1200] if items else "пусто"
-        return f"HTTP: статус 200, записей {len(items)}, распознано {len(self.parse(data))}\nПример: {sample}"
+        return (
+            f"HTTP: статус 200, записей {len(items)}, распознано {len(self.parse(data))}\n"
+            f"Пример: {sample}"
+        )
 
 
 # ====================== РАССЫЛКА ЛОТОВ ======================
@@ -489,18 +595,24 @@ def format_listing(l: Listing) -> str:
         price = f"{l.price_stars:,} ⭐"
     else:
         price = "цена не указана"
-    lines = [head, f"👤 {seller}", f"💰 <b>{price}</b> · {html.escape(l.market)}"]
+    lines = [
+        "🔥 <b>Новый лот в продаже!</b>",
+        "",
+        head,
+        f"👤 Продавец: {seller}",
+        f"💎 Цена: <b>{price}</b> · {html.escape(l.market)}",
+    ]
     if l.attrs:
-        lines.append("🧬 " + " | ".join(html.escape(a) for a in l.attrs))
+        lines.append("🧬 Атрибуты: " + " | ".join(html.escape(a) for a in l.attrs))
     return "\n".join(lines)
 
 
 def kb_listing(l: Listing) -> InlineKeyboardMarkup | None:
     row = []
     if l.seller:
-        row.append(InlineKeyboardButton(text="✉️ Написать", url=f"https://t.me/{l.seller}"))
+        row.append(InlineKeyboardButton(text="✉️ Написать продавцу", url=f"https://t.me/{l.seller}"))
     if l.nft_url:
-        row.append(InlineKeyboardButton(text="🎁 NFT", url=l.nft_url))
+        row.append(InlineKeyboardButton(text="🎁 Открыть NFT", url=l.nft_url))
     return InlineKeyboardMarkup(inline_keyboard=[row]) if row else None
 
 
@@ -535,7 +647,10 @@ async def broadcast(listings: list[Listing]):
 
 
 async def poller():
-    logging.info("[POLL] Трекер запущен.")
+    if not SOURCES:
+        logging.warning("[POLL] Источники не подключены: укажите TG_API_ID+TG_API_HASH или LISTINGS_URL.")
+        return
+    logging.info("[POLL] Live-трекер запущен.")
     warm = False
     while True:
         try:
@@ -551,7 +666,7 @@ async def poller():
                 logging.info(f"[POLL] новых лотов: {len(new_keys)}")
                 await broadcast([by_key[k] for k in new_keys])
             elif not warm:
-                warm = True  # первый проход только запоминаем, чтобы не засыпать лотами
+                warm = True
                 logging.info(f"[POLL] прогрев: запомнено {len(by_key)} лотов")
         except Exception as e:
             logging.warning(f"[POLL] ошибка цикла: {e}")
@@ -560,96 +675,160 @@ async def poller():
 
 # ====================== КЛАВИАТУРЫ И ТЕКСТЫ ======================
 def kb_welcome() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"💳 Купить подписку ({SUB_PRICE})", callback_data="pay_menu")],
-        [InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="enter_promo")],
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"💎 Оформить подписку ({SUB_PRICE})", callback_data="pay_menu")],
+            [InlineKeyboardButton(text="🎟 Активировать промокод", callback_data="enter_promo")],
+        ]
+    )
 
 
 def kb_pay() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Я оплатил", callback_data="paid_confirm")],
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="back_start")],
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Я оплатил", callback_data="paid_confirm")],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="back_start")],
+        ]
+    )
 
 
 def kb_write_admin() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"✉️ Написать @{ADMIN_USERNAME}", url=f"https://t.me/{ADMIN_USERNAME}")],
-        [InlineKeyboardButton(text="🔙 Вернуться к реквизитам", callback_data="pay_menu")],
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"✉️ Отправить чек @{ADMIN_USERNAME}", url=f"https://t.me/{ADMIN_USERNAME}")],
+            [InlineKeyboardButton(text="🔙 Вернуться к реквизитам", callback_data="pay_menu")],
+        ]
+    )
 
 
 def kb_main(user_id: int) -> InlineKeyboardMarkup:
     live = get_prefs(user_id)["live"]
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="🔴 Live: ВКЛ (выключить)" if live else "🟢 Включить Live",
-            callback_data="live_toggle",
-        )],
-        [InlineKeyboardButton(text="⚙️ Фильтры", callback_data="menu_filters")],
-        [
-            InlineKeyboardButton(text="👤 Профиль", callback_data="menu_profile"),
-            InlineKeyboardButton(text="🎟 Промокод", callback_data="enter_promo"),
-        ],
-    ])
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔴 Live-поток: ВКЛ (остановить)" if live else "🟢 Запустить Live-поток",
+                    callback_data="live_toggle",
+                )
+            ],
+            [InlineKeyboardButton(text="⚙️ Настройка фильтров", callback_data="menu_filters")],
+            [
+                InlineKeyboardButton(text="👤 Мой профиль", callback_data="menu_profile"),
+                InlineKeyboardButton(text="🎟 Промокод", callback_data="enter_promo"),
+            ],
+        ]
+    )
 
 
 def kb_filters() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="💰 Цена от", callback_data="fl_min"),
-            InlineKeyboardButton(text="💰 Цена до", callback_data="fl_max"),
-        ],
-        [InlineKeyboardButton(text="🎁 Коллекции", callback_data="fl_cols")],
-        [InlineKeyboardButton(text="♻️ Сбросить фильтры", callback_data="fl_reset")],
-        [InlineKeyboardButton(text="← В меню", callback_data="back_start")],
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📉 Цена от (TON)", callback_data="fl_min"),
+                InlineKeyboardButton(text="📈 Цена до (TON)", callback_data="fl_max"),
+            ],
+            [InlineKeyboardButton(text="🎁 Выбрать NFT-коллекции", callback_data="fl_cols_page:0")],
+            [InlineKeyboardButton(text="✍️ Ввести коллекции текстом", callback_data="fl_cols_text")],
+            [InlineKeyboardButton(text="♻️ Сбросить все фильтры", callback_data="fl_reset")],
+            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_start")],
+        ]
+    )
+
+
+def kb_collections_picker(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
+    selected_norms = {_norm(c) for c in get_selected_cols(user_id)}
+    total = len(KNOWN_COLLECTIONS)
+    max_page = max(0, (total - 1) // COLS_PER_PAGE)
+    page = max(0, min(page, max_page))
+    start = page * COLS_PER_PAGE
+    chunk = KNOWN_COLLECTIONS[start : start + COLS_PER_PAGE]
+
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for idx, name in enumerate(chunk, start=start):
+        is_on = _norm(name) in selected_norms
+        label = f"{'✅' if is_on else '▫️'} {name}"
+        pair.append(InlineKeyboardButton(text=label, callback_data=f"fl_col_tog:{idx}:{page}"))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"fl_cols_page:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"📄 {page + 1}/{max_page + 1}", callback_data="noop"))
+    if page < max_page:
+        nav.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"fl_cols_page:{page + 1}"))
+    rows.append(nav)
+
+    rows.append([
+        InlineKeyboardButton(text="🌐 Выбрать все (сбросить)", callback_data=f"fl_col_all:{page}"),
+        InlineKeyboardButton(text="✅ Готово", callback_data="menu_filters"),
     ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 TEXT_BANNED = "<b>🚫 Ваш доступ к боту заблокирован.</b>"
 TEXT_NO_SUB = (
-    "<b>🔒 Для доступа нужна подписка!</b>\n\n"
-    f"• Срок: <b>{SUB_DAYS} дней</b>\n• Цена: <b>{SUB_PRICE}</b>"
+    "<b>🔒 Доступ только по активной подписке</b>\n\n"
+    "Оформите подписку, чтобы получать новые NFT-лоты в реальном времени и настраивать фильтры.\n\n"
+    f"⏳ Срок действия: <b>{SUB_DAYS} дней</b>\n"
+    f"💎 Стоимость: <b>{SUB_PRICE}</b>"
 )
 TEXT_START_UNPAID = (
-    "<b>⚡ Live-трекер NFT-подарков</b>\n\n"
-    "Новые лоты на продажу прилетают сюда сразу после выставления: подарок, "
-    "продавец, цена и кнопка «Написать».\n\n"
-    f"🔒 Доступ по подписке: <b>{SUB_DAYS} дней — {SUB_PRICE}</b>.\n"
-    "Купите подписку или активируйте промокод 👇"
+    "<b>⚡ Добро пожаловать в Live-трекер NFT-подарков!</b>\n\n"
+    "Ловите редкие и выгодные NFT-подарки сразу в момент выставления на продажу:\n"
+    "• 🎁 Мгновенные уведомления о новых лотах\n"
+    "• 👤 Прямая ссылка на продавца и карточку подарка\n"
+    "• ⚙️ Гибкие фильтры по цене в TON и всем NFT-коллекциям\n\n"
+    f"🔑 <b>Подписка на {SUB_DAYS} дней — {SUB_PRICE}</b>\n"
+    "Выберите действие ниже 👇"
 )
 TEXT_PAY = (
-    f"<b>💎 Подписка на 3 месяца ({SUB_PRICE})</b>\n\n"
-    f"Переведите ровно <b>{SUB_PRICE}</b> в сети <b>TON</b> на адрес:\n\n"
+    f"<b>💎 Оформление подписки на {SUB_DAYS} дней</b>\n\n"
+    f"Переведите ровно <b>{SUB_PRICE}</b> в сети <b>TON</b> на кошелёк:\n\n"
     f"<code>{WALLET_ADDRESS}</code>\n"
     "<i>(нажмите на адрес, чтобы скопировать)</i>\n\n"
-    "1. Сделайте скриншот транзакции или скопируйте хэш.\n"
-    "2. Нажмите «✅ Я оплатил».\n"
-    f"3. Отправьте чек <b>@{ADMIN_USERNAME}</b> для активации."
+    "📌 <b>Как активировать доступ:</b>\n"
+    "1. Выполните перевод и сохраните скриншот или хэш транзакции.\n"
+    "2. Нажмите кнопку <b>«✅ Я оплатил»</b> ниже.\n"
+    f"3. Отправьте чек в личные сообщения <b>@{ADMIN_USERNAME}</b>."
 )
 TEXT_PAID = (
-    "<b>⏳ Заявка создана!</b>\n\n"
-    f"Отправьте скриншот перевода: 👉 <b>@{ADMIN_USERNAME}</b>\n\n"
-    "<i>После проверки бот пришлёт уведомление об открытии доступа.</i>"
+    "<b>⏳ Заявка на проверку оплаты создана!</b>\n\n"
+    f"Отправьте скриншот перевода администратору 👉 <b>@{ADMIN_USERNAME}</b>\n\n"
+    "<i>Сразу после проверки бот откроет вам полный доступ к трекеру.</i>"
 )
 
 
 def main_text(user_id: int) -> str:
-    live = get_prefs(user_id)["live"]
-    status = "🔴 включён — новые лоты приходят сюда" if live else "⚪ выключен"
-    return f"<b>⚡ Live-трекер NFT-подарков</b>\n\n✅ Подписка активна.\nLive: {status}"
+    p = get_prefs(user_id)
+    live = p["live"]
+    status = "🟢 <b>ВКЛЮЧЁН</b> — новые лоты прилетают сюда автоматически" if live else "⚪ <b>ВЫКЛЮЧЕН</b> — нажмите кнопку ниже для запуска"
+    mx = "без лимита" if p["max"] >= MAX_PRICE_DEFAULT else f"{p['max']:g} TON"
+    cols = p["cols"] or "все коллекции"
+    return (
+        "<b>⚡ Live-трекер NFT-подарков</b>\n\n"
+        "✅ Подписка: <b>Активна</b>\n"
+        f"📡 Статус потока: {status}\n\n"
+        "<b>Текущие фильтры:</b>\n"
+        f"• Диапазон: <b>{p['min']:g} — {mx}</b>\n"
+        f"• Коллекции: <b>{html.escape(cols)}</b>"
+    )
 
 
 def filters_text(user_id: int) -> str:
     p = get_prefs(user_id)
     mx = "без лимита" if p["max"] >= MAX_PRICE_DEFAULT else f"{p['max']:g} TON"
-    cols = p["cols"] or "все"
+    cols = p["cols"] or "все коллекции"
     return (
-        "<b>⚙️ Фильтры Live</b>\n\n"
-        f"• Цена от: <b>{p['min']:g} TON</b>\n"
-        f"• Цена до: <b>{mx}</b>\n"
-        f"• Коллекции: <b>{html.escape(cols)}</b>"
+        "<b>⚙️ Настройка фильтров Live-потока</b>\n\n"
+        f"• 📉 Цена от: <b>{p['min']:g} TON</b>\n"
+        f"• 📈 Цена до: <b>{mx}</b>\n"
+        f"• 🎁 Коллекции: <b>{html.escape(cols)}</b>\n\n"
+        "<i>Если коллекции не выбраны — приходят лоты по всем подаркам.</i>"
     )
 
 
@@ -676,6 +855,11 @@ async def need_sub(c: types.CallbackQuery) -> bool:
 
 
 # ====================== ХЭНДЛЕРЫ ПОЛЬЗОВАТЕЛЕЙ ======================
+@dp.callback_query(F.data == "noop")
+async def cb_noop(c: types.CallbackQuery):
+    await c.answer()
+
+
 @dp.message(Command("start"))
 async def cmd_start(m: types.Message, state: FSMContext):
     await state.clear()
@@ -753,8 +937,9 @@ async def cb_profile(c: types.CallbackQuery):
         return
     _, until = has_sub(c.from_user.id)
     await c.message.edit_text(
-        f"<b>👤 Профиль</b>\n\nID: <code>{c.from_user.id}</code>\n"
-        f"Подписка активна до: <b>{until}</b>",
+        f"<b>👤 Мой профиль</b>\n\n"
+        f"🆔 ID: <code>{c.from_user.id}</code>\n"
+        f"⏳ Подписка активна до: <b>{until}</b>",
         reply_markup=kb_main(c.from_user.id),
     )
     await c.answer()
@@ -767,19 +952,144 @@ async def cb_live(c: types.CallbackQuery):
     new = 0 if get_prefs(c.from_user.id)["live"] else 1
     db("UPDATE users SET live_on=? WHERE user_id=?", (new, c.from_user.id))
     await c.message.edit_text(main_text(c.from_user.id), reply_markup=kb_main(c.from_user.id))
-    await c.answer("Live включён" if new else "Live выключен")
+    await c.answer("Live-поток включён" if new else "Live-поток остановлен")
 
 
 @dp.callback_query(F.data == "menu_filters")
-async def cb_filters(c: types.CallbackQuery):
+async def cb_filters(c: types.CallbackQuery, state: FSMContext):
+    await state.clear()
     if await guard_cb(c) or await need_sub(c):
         return
     await c.message.edit_text(filters_text(c.from_user.id), reply_markup=kb_filters())
     await c.answer()
 
 
+@dp.callback_query(F.data.startswith("fl_cols_page:"))
+async def cb_cols_page(c: types.CallbackQuery):
+    if await guard_cb(c) or await need_sub(c):
+        return
+    page = int(c.data.split(":")[1])
+    sel = get_selected_cols(c.from_user.id)
+    chosen = ", ".join(sel) if sel else "все коллекции"
+    await c.message.edit_text(
+        f"<b>🎁 Выбор NFT-коллекций</b>\n\n"
+        f"Выбрано: <b>{html.escape(chosen)}</b>\n"
+        "Нажимайте на коллекции ниже, чтобы включить или убрать их:",
+        reply_markup=kb_collections_picker(c.from_user.id, page),
+    )
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("fl_col_tog:"))
+async def cb_col_toggle(c: types.CallbackQuery):
+    if await guard_cb(c) or await need_sub(c):
+        return
+    _, idx_str, page_str = c.data.split(":")
+    idx, page = int(idx_str), int(page_str)
+    if 0 <= idx < len(KNOWN_COLLECTIONS):
+        target = KNOWN_COLLECTIONS[idx]
+        cur = get_selected_cols(c.from_user.id)
+        target_norm = _norm(target)
+        if any(_norm(x) == target_norm for x in cur):
+            cur = [x for x in cur if _norm(x) != target_norm]
+        else:
+            cur.append(target)
+        set_selected_cols(c.from_user.id, cur)
+
+    sel = get_selected_cols(c.from_user.id)
+    chosen = ", ".join(sel) if sel else "все коллекции"
+    await c.message.edit_text(
+        f"<b>🎁 Выбор NFT-коллекций</b>\n\n"
+        f"Выбрано: <b>{html.escape(chosen)}</b>\n"
+        "Нажимайте на коллекции ниже, чтобы включить или убрать их:",
+        reply_markup=kb_collections_picker(c.from_user.id, page),
+    )
+    await c.answer()
+
+
+@dp.callback_query(F.data.startswith("fl_col_all:"))
+async def cb_col_all(c: types.CallbackQuery):
+    if await guard_cb(c) or await need_sub(c):
+        return
+    page = int(c.data.split(":")[1])
+    set_selected_cols(c.from_user.id, [])
+    await c.message.edit_text(
+        "<b>🎁 Выбор NFT-коллекций</b>\n\n"
+        "Выбрано: <b>все коллекции</b>\n"
+        "Нажимайте на коллекции ниже, чтобы включить или убрать их:",
+        reply_markup=kb_collections_picker(c.from_user.id, page),
+    )
+    await c.answer("Выбраны все коллекции")
+
+
+@dp.callback_query(F.data == "fl_min")
+async def cb_fl_min(c: types.CallbackQuery, state: FSMContext):
+    if await guard_cb(c) or await need_sub(c):
+        return
+    await state.set_state(FilterStates.waiting_min)
+    await c.message.answer("📉 Введите минимальную цену в TON (например <code>5</code> или <code>0</code>):")
+    await c.answer()
+
+
+@dp.message(FilterStates.waiting_min)
+async def process_fl_min(m: types.Message, state: FSMContext):
+    try:
+        val = max(0.0, float((m.text or "").replace(",", ".").strip()))
+    except ValueError:
+        await m.answer("Введите число, например <code>5</code>")
+        return
+    await state.clear()
+    db("UPDATE users SET min_ton=? WHERE user_id=?", (val, m.from_user.id))
+    await m.answer(filters_text(m.from_user.id), reply_markup=kb_filters())
+
+
+@dp.callback_query(F.data == "fl_max")
+async def cb_fl_max(c: types.CallbackQuery, state: FSMContext):
+    if await guard_cb(c) or await need_sub(c):
+        return
+    await state.set_state(FilterStates.waiting_max)
+    await c.message.answer("📈 Введите максимальную цену в TON (например <code>50</code> или <code>0</code> для снятия лимита):")
+    await c.answer()
+
+
+@dp.message(FilterStates.waiting_max)
+async def process_fl_max(m: types.Message, state: FSMContext):
+    try:
+        val = float((m.text or "").replace(",", ".").strip())
+    except ValueError:
+        await m.answer("Введите число, например <code>50</code>")
+        return
+    if val <= 0:
+        val = MAX_PRICE_DEFAULT
+    await state.clear()
+    db("UPDATE users SET max_ton=? WHERE user_id=?", (val, m.from_user.id))
+    await m.answer(filters_text(m.from_user.id), reply_markup=kb_filters())
+
+
+@dp.callback_query(F.data == "fl_cols_text")
+async def cb_fl_cols(c: types.CallbackQuery, state: FSMContext):
+    if await guard_cb(c) or await need_sub(c):
+        return
+    await state.set_state(FilterStates.waiting_cols)
+    await c.message.answer(
+        "✍️ Введите названия коллекций через запятую (например <code>Plush Pepe, Durov's Cap</code>) "
+        "или <code>все</code> для сброса:"
+    )
+    await c.answer()
+
+
+@dp.message(FilterStates.waiting_cols)
+async def process_fl_cols(m: types.Message, state: FSMContext):
+    raw = (m.text or "").strip()
+    cols = "" if raw.lower() in ("", "все", "all", "-") else raw
+    await state.clear()
+    db("UPDATE users SET collections=? WHERE user_id=?", (cols, m.from_user.id))
+    await m.answer(filters_text(m.from_user.id), reply_markup=kb_filters())
+
+
 @dp.callback_query(F.data == "fl_reset")
-async def cb_fl_reset(c: types.CallbackQuery):
+async def cb_fl_reset(c: types.CallbackQuery, state: FSMContext):
+    await state.clear()
     if await guard_cb(c) or await need_sub(c):
         return
     db(
@@ -790,86 +1100,25 @@ async def cb_fl_reset(c: types.CallbackQuery):
     await c.answer("Фильтры сброшены")
 
 
-@dp.callback_query(F.data.in_({"fl_min", "fl_max", "fl_cols"}))
-async def cb_fl_ask(c: types.CallbackQuery, state: FSMContext):
-    if await guard_cb(c) or await need_sub(c):
-        return
-    if c.data == "fl_min":
-        await state.set_state(FilterStates.waiting_min)
-        await c.message.answer("Минимальная цена в TON (например <code>5</code>, 0 — без минимума):")
-    elif c.data == "fl_max":
-        await state.set_state(FilterStates.waiting_max)
-        await c.message.answer("Максимальная цена в TON (например <code>50</code>, 0 — без лимита):")
-    else:
-        await state.set_state(FilterStates.waiting_cols)
-        await c.message.answer(
-            "Коллекции через запятую, например <code>PlushPepe, DurovsCap</code>.\n"
-            "Отправьте <code>все</code>, чтобы получать любые."
-        )
-    await c.answer()
-
-
-def _num(text: str) -> float | None:
-    try:
-        v = float((text or "").replace(",", ".").strip())
-        return v if v >= 0 else None
-    except ValueError:
-        return None
-
-
-@dp.message(FilterStates.waiting_min)
-async def fl_set_min(m: types.Message, state: FSMContext):
-    v = _num(m.text)
-    if v is None:
-        await m.answer("Нужно число, например <code>5</code>.")
-        return
-    db("UPDATE users SET min_ton=? WHERE user_id=?", (v, m.from_user.id))
-    await state.clear()
-    await m.answer(filters_text(m.from_user.id), reply_markup=kb_filters())
-
-
-@dp.message(FilterStates.waiting_max)
-async def fl_set_max(m: types.Message, state: FSMContext):
-    v = _num(m.text)
-    if v is None:
-        await m.answer("Нужно число, например <code>50</code>.")
-        return
-    db(
-        "UPDATE users SET max_ton=? WHERE user_id=?",
-        (v if v > 0 else MAX_PRICE_DEFAULT, m.from_user.id),
-    )
-    await state.clear()
-    await m.answer(filters_text(m.from_user.id), reply_markup=kb_filters())
-
-
-@dp.message(FilterStates.waiting_cols)
-async def fl_set_cols(m: types.Message, state: FSMContext):
-    text = (m.text or "").strip()
-    cols = "" if text.lower() in {"все", "всё", "all", "0"} else text
-    db("UPDATE users SET collections=? WHERE user_id=?", (cols, m.from_user.id))
-    await state.clear()
-    await m.answer(filters_text(m.from_user.id), reply_markup=kb_filters())
-
-
 # ====================== АДМИН-КОМАНДЫ ======================
-def is_admin(uid: int) -> bool:
-    return uid == ADMIN_ID
+def is_admin(user_id: int) -> bool:
+    return user_id == ADMIN_ID
 
 
-@dp.message(Command("admin"))
-async def cmd_admin(m: types.Message):
+@dp.message(Command("debug_source"))
+async def cmd_debug_source(m: types.Message):
     if not is_admin(m.from_user.id):
         return
-    await m.answer(
-        "<b>🛡 Админ-команды</b>\n\n"
-        "<code>/grant ID [дни]</code> — выдать подписку\n"
-        "<code>/revoke ID</code> — забрать подписку\n"
-        "<code>/ban ID</code> · <code>/unban ID</code>\n"
-        "<code>/newpromo КОД ДНИ [лимит]</code> — создать промокод\n"
-        "<code>/promos</code> — список промокодов\n"
-        "<code>/stats</code> — статистика\n"
-        "<code>/debug_source</code> — проверка источников лотов"
-    )
+    if not SOURCES:
+        await m.answer("⚠️ Источники не подключены (проверьте TG_API_ID/TG_API_HASH или LISTINGS_URL).")
+        return
+    parts = []
+    for src in SOURCES:
+        try:
+            parts.append(await src.debug())
+        except Exception as e:
+            parts.append(f"{src.name}: ошибка {e}")
+    await m.answer("\n\n".join(parts)[:4000])
 
 
 @dp.message(Command("grant"))
@@ -877,23 +1126,17 @@ async def cmd_grant(m: types.Message, command: CommandObject):
     if not is_admin(m.from_user.id) or not command.args:
         return
     parts = command.args.split()
-    try:
-        uid = int(parts[0])
-        days = int(parts[1]) if len(parts) > 1 else SUB_DAYS
-    except ValueError:
-        await m.answer("Формат: <code>/grant 123456789 30</code>")
-        return
-    await m.answer(f"✅ Подписка выдана <code>{uid}</code> до <b>{extend_sub(uid, days)}</b>.")
+    uid = int(parts[0])
+    days = int(parts[1]) if len(parts) > 1 else SUB_DAYS
+    until = extend_sub(uid, days)
+    await m.answer(f"✅ Выдана подписка <code>{uid}</code> на {days} дн. (до <b>{until}</b>).")
 
 
 @dp.message(Command("revoke"))
 async def cmd_revoke(m: types.Message, command: CommandObject):
     if not is_admin(m.from_user.id) or not command.args:
         return
-    try:
-        uid = int(command.args.split()[0])
-    except ValueError:
-        return
+    uid = int(command.args.split()[0])
     revoke_sub(uid)
     await m.answer(f"🚫 Подписка у <code>{uid}</code> отозвана.")
 
@@ -902,104 +1145,56 @@ async def cmd_revoke(m: types.Message, command: CommandObject):
 async def cmd_ban(m: types.Message, command: CommandObject):
     if not is_admin(m.from_user.id) or not command.args:
         return
-    try:
-        uid = int(command.args.split()[0])
-    except ValueError:
-        return
+    uid = int(command.args.split()[0])
     set_ban(uid, True)
-    await m.answer(f"🔨 <code>{uid}</code> заблокирован.")
+    await m.answer(f"🔨 Пользователь <code>{uid}</code> заблокирован.")
 
 
 @dp.message(Command("unban"))
 async def cmd_unban(m: types.Message, command: CommandObject):
     if not is_admin(m.from_user.id) or not command.args:
         return
-    try:
-        uid = int(command.args.split()[0])
-    except ValueError:
-        return
+    uid = int(command.args.split()[0])
     set_ban(uid, False)
-    await m.answer(f"🔓 <code>{uid}</code> разблокирован.")
+    await m.answer(f"🔓 Пользователь <code>{uid}</code> разблокирован.")
 
 
-@dp.message(Command("newpromo"))
-async def cmd_newpromo(m: types.Message, command: CommandObject):
+@dp.message(Command("addpromo"))
+async def cmd_addpromo(m: types.Message, command: CommandObject):
     if not is_admin(m.from_user.id) or not command.args:
         return
     parts = command.args.split()
-    try:
-        code = create_promo(parts[0], int(parts[1]), int(parts[2]) if len(parts) > 2 else 100)
-    except (ValueError, IndexError):
-        await m.answer("Формат: <code>/newpromo VIP30 30 50</code>")
-        return
-    await m.answer(f"🎟 Промокод <code>{code}</code> сохранён.")
-
-
-@dp.message(Command("promos"))
-async def cmd_promos(m: types.Message):
-    if not is_admin(m.from_user.id):
-        return
-    rows = db("SELECT code, days, uses_left FROM promocodes ORDER BY code", many=True)
-    if not rows:
-        await m.answer("Промокодов нет.")
-        return
-    await m.answer(
-        "<b>📋 Промокоды:</b>\n\n"
-        + "\n".join(f"• <code>{c}</code> — {d} дн. (осталось {u})" for c, d, u in rows)
-    )
-
-
-@dp.message(Command("stats"))
-async def cmd_stats(m: types.Message):
-    if not is_admin(m.from_user.id):
-        return
-    total = db("SELECT COUNT(*) FROM users", one=True)[0]
-    live = db("SELECT COUNT(*) FROM users WHERE live_on=1", one=True)[0]
-    seen = db("SELECT COUNT(*) FROM seen_listings", one=True)[0]
-    await m.answer(
-        f"<b>📊 Статистика</b>\n\nПользователей: <b>{total}</b>\n"
-        f"С включённым Live: <b>{live}</b>\nЗапомнено лотов: <b>{seen}</b>\n"
-        f"Источников подключено: <b>{len(SOURCES)}</b>"
-    )
-
-
-@dp.message(Command("debug_source"))
-async def cmd_debug_source(m: types.Message):
-    if not is_admin(m.from_user.id):
-        return
-    if not SOURCES:
-        await m.answer(
-            "❌ Нет источников. Задайте TG_API_ID и TG_API_HASH (Telegram Market) "
-            "или LISTINGS_URL (свой JSON-эндпоинт) и перезапустите бота."
-        )
-        return
-    for src in SOURCES:
-        try:
-            text = await src.debug()
-        except Exception as e:
-            text = f"{src.name}: ошибка — {e}"
-        await m.answer(f"<code>{html.escape(text[:3500])}</code>")
+    code = parts[0]
+    days = int(parts[1]) if len(parts) > 1 else SUB_DAYS
+    uses = int(parts[2]) if len(parts) > 2 else 100
+    saved = create_promo(code, days, uses)
+    await m.answer(f"🎟 Промокод <code>{saved}</code>: {days} дн., лимит {uses}.")
 
 
 # ====================== ЗАПУСК ======================
-async def main():
-    init_db()
-    await bot.delete_webhook(drop_pending_updates=True)
-
+async def init_sources():
     if TG_API_ID and TG_API_HASH:
-        from telethon import TelegramClient
+        try:
+            from telethon import TelegramClient
+            from telethon.sessions import StringSession
 
-        client = TelegramClient(TG_SESSION, TG_API_ID, TG_API_HASH)
-        await client.start()  # при первом запуске спросит номер и код в терминале
-        SOURCES.append(TelegramResaleSource(client))
+            sess = StringSession(TG_SESSION) if len(TG_SESSION) > 100 else TG_SESSION
+            client = TelegramClient(sess, TG_API_ID, TG_API_HASH)
+            await client.start()
+            SOURCES.append(TelegramResaleSource(client))
+            logging.info("[INIT] Подключён TelegramResaleSource (Telethon).")
+        except Exception as e:
+            logging.error(f"[INIT] Ошибка запуска Telethon: {e}")
+
     if LISTINGS_URL:
         SOURCES.append(HttpSource())
-    if not SOURCES:
-        logging.warning(
-            "Источники лотов не заданы (TG_API_ID/TG_API_HASH или LISTINGS_URL). "
-            "Бот запустится, но лоты приходить не будут."
-        )
+        logging.info("[INIT] Подключён HttpSource.")
 
+
+async def main():
+    init_db()
+    await init_sources()
+    await bot.delete_webhook(drop_pending_updates=True)
     asyncio.create_task(poller())
     await dp.start_polling(bot)
 
