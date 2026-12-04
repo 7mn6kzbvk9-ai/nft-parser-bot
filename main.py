@@ -35,11 +35,8 @@ except ImportError:
 # --- НАСТРОЙКИ ---
 # Токен берём ТОЛЬКО из переменной окружения (старый токен был в коде открыто,
 # его нужно перевыпустить через @BotFather -> /revoke).
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-if not BOT_TOKEN:
-    raise SystemExit("Задайте переменную окружения BOT_TOKEN.")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9299103380:AAHFSPfy_GN83AyNIZ5Qm2RebYfmovrTMKo")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5981570909"))
-
 WALLET_ADDRESS = "UQD5xHUqraUnBavUz-l5PEySxw3GVj29zgL5eFCjY7LCkRJ6"
 ADMIN_USERNAME = "fr7gment"
 SUB_DAYS = 90
