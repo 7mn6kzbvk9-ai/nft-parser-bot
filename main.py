@@ -658,17 +658,19 @@ def _write_url(username: str) -> str:
 def format_listing(l: Listing) -> str:
     name = f"{l.title} #{l.number}" if l.number else l.title
     owner = f"@{html.escape(l.seller)}" if l.seller else "скрыт"
+    url = l.nft_url or _build_nft_url("", l.title, l.number)
     lines: list[str] = []
     if l.is_cancelled:
         lines.append("⚠️ <b>Лот отменён / снят с продажи!</b>")
     lines.append(f"🎁 Подарок: <b>{html.escape(name)}</b>")
-    if l.nft_url:
-        lines.append(f"🔗 Лот:\n{l.nft_url}")
+    if url:
+        lines.append(f"🔗 Лот:\n{url}")
     lines.append(f"👤 Владелец: {owner}")
     return "\n".join(lines)
 
 
 def kb_listing(l: Listing) -> InlineKeyboardMarkup | None:
+    url = l.nft_url or _build_nft_url("", l.title, l.number)
     rows: list[list[InlineKeyboardButton]] = []
     if l.seller:
         rows.append([
@@ -681,22 +683,23 @@ def kb_listing(l: Listing) -> InlineKeyboardMarkup | None:
                 text="Владелец", url=f"https://t.me/{l.seller.lstrip('@')}"
             )
         )
-    if l.nft_url:
-        bottom.append(InlineKeyboardButton(text="NFT-подарок", url=l.nft_url))
+    if url:
+        bottom.append(InlineKeyboardButton(text="NFT-подарок", url=url))
     if bottom:
         rows.append(bottom)
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
 async def send_listing(user_id: int, l: Listing) -> bool:
+    url = l.nft_url or _build_nft_url("", l.title, l.number)
     try:
         await bot.send_message(
             user_id,
             format_listing(l),
             reply_markup=kb_listing(l),
             link_preview_options=LinkPreviewOptions(
-                is_disabled=not bool(l.nft_url),
-                prefer_large_media=True,
+                is_disabled=not bool(url),
+                show_above_text=False,
             ),
         )
         return True
