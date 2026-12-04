@@ -8,6 +8,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from urllib.parse import quote
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, types
@@ -21,7 +22,7 @@ from aiogram.exceptions import (
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9299103380:AAHFSPfy_GN83AyNIZ5Qm2RebYfmovrTMKo")
@@ -41,10 +42,14 @@ TG_SESSION = os.getenv("TG_SESSION", "tracker_session").strip()
 LISTINGS_URL = os.getenv("LISTINGS_URL", "").strip()
 LISTINGS_PROXY = os.getenv("LISTINGS_PROXY", "").strip() or None
 
-POLL_DELAY = float(os.getenv("POLL_DELAY", "1"))
-SEND_DELAY = float(os.getenv("SEND_DELAY", "1.0"))
+POLL_DELAY = float(os.getenv("POLL_DELAY", "6"))
+SEND_DELAY = float(os.getenv("SEND_DELAY", "2.5"))
 MAX_PRICE_DEFAULT = 100000.0
 COLS_PER_PAGE = 14
+
+WRITE_TEMPLATE_TEXT = (
+    "Здравствуйте, продаёте нфт? Предложу хорошую сумму и не заставлю кидать первым"
+)
 
 TON_PRESETS: dict[str, tuple[float, float, str]] = {
     "5_10": (5.0, 10.0, "5–10 TON"),
@@ -142,6 +147,7 @@ DB_PATH = os.path.join(DATA_DIR, "tracker.db")
 SOURCES: list = []
 KNOWN_COLLECTIONS: list[str] = list(ALL_COLLECTIONS)
 TG_CLIENT = None
+PREV_ACTIVE_LISTINGS: dict[str, "Listing"] = {}
 
 
 class FilterStates(StatesGroup):
@@ -194,6 +200,14 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS seen_listings (
             key TEXT PRIMARY KEY,
+            ts INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS cancelled_listings (
+            key TEXT PRIMARY KEY,
+            title TEXT,
+            seller TEXT,
+            price_ton REAL,
+            nft_url TEXT,
             ts INTEGER
         );
         """
@@ -345,6 +359,24 @@ def mark_new(keys: list[str]) -> set[str]:
     return new
 
 
+def record_cancelled(listings: list["Listing"]):
+    if not listings:
+        return
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        now = int(time.time())
+        for l in listings:
+            conn.execute(
+                "INSERT OR REPLACE INTO cancelled_listings "
+                "(key, title, seller, price_ton, nft_url, ts) VALUES (?,?,?,?,?,?)",
+                (f"cancel:{l.key}", l.title, l.seller, l.price_ton, l.nft_url, now),
+            )
+        conn.execute("DELETE FROM cancelled_listings WHERE ts < ?", (now - 7 * 86400,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 # ====================== ЛОТЫ И ИСТОЧНИКИ ======================
 @dataclass
 class Listing:
@@ -357,10 +389,20 @@ class Listing:
     market: str = ""
     attrs: list[str] = field(default_factory=list)
     nft_url: str = ""
+    is_cancelled: bool = False
 
 
 def _norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def _build_nft_url(slug: str, title: str, number: str) -> str:
+    if slug:
+        return f"https://t.me/nft/{slug}"
+    clean_title = re.sub(r"[^A-Za-z0-9]", "", title or "")
+    if clean_title and number:
+        return f"https://t.me/nft/{clean_title}-{number}"
+    return ""
 
 
 def _register_collection_name(title: str):
@@ -442,6 +484,7 @@ class TelegramResaleSource:
                 stars = int(g.resell_stars)
             slug = getattr(g, "slug", "") or ""
             title = getattr(g, "title", "") or "Gift"
+            num = str(getattr(g, "num", "") or "")
             _register_collection_name(title)
             attrs = [
                 a.name
@@ -450,15 +493,15 @@ class TelegramResaleSource:
             ]
             out.append(
                 Listing(
-                    key=f"tg:{slug or g.id}:{ton or stars}",
+                    key=f"tg:{slug or g.id}:{num}:{ton or stars}",
                     title=title,
-                    number=str(getattr(g, "num", "") or ""),
+                    number=num,
                     seller=username,
                     price_ton=ton,
                     price_stars=stars,
                     market=self.name,
                     attrs=attrs,
-                    nft_url=f"https://t.me/nft/{slug}" if slug else "",
+                    nft_url=_build_nft_url(slug, title, num),
                 )
             )
         return out
@@ -469,7 +512,7 @@ class TelegramResaleSource:
 
         if not self.gift_ids or time.time() - self.refreshed > 1800:
             await self.refresh()
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(2)
 
         async def one(gid: int) -> list[Listing]:
             async with sem:
@@ -481,12 +524,12 @@ class TelegramResaleSource:
                     )
                 except FloodWaitError as e:
                     logging.warning(f"[TG] FloodWait {e.seconds} сек")
-                    await asyncio.sleep(e.seconds)
+                    await asyncio.sleep(min(e.seconds, 15))
                     return []
                 except Exception as e:
                     logging.warning(f"[TG] gift {gid}: {e}")
                     return []
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.45)
                 return self.parse(res)
 
         chunks = await asyncio.gather(*(one(g) for g in self.gift_ids))
@@ -560,20 +603,18 @@ class HttpSource:
             )
             _register_collection_name(title)
             num = str(it.get("number") or it.get("giftNumber") or it.get("num") or "")
-            slug = str(it.get("slug") or "") or (
-                re.sub(r"[^A-Za-z0-9]", "", title) + (f"-{num}" if num else "")
-            )
+            slug = str(it.get("slug") or "")
             price = self._price(it)
             out.append(
                 Listing(
-                    key=f"http:{it.get('id') or slug}:{price}",
+                    key=f"http:{it.get('id') or slug or title}:{num}:{price}",
                     title=title,
                     number=num,
                     seller=seller,
                     price_ton=round(price, 2) if price else None,
                     market=str(it.get("market") or it.get("marketplace") or "market"),
                     attrs=[],
-                    nft_url=f"https://t.me/nft/{slug}" if slug else "",
+                    nft_url=_build_nft_url(slug, title, num),
                 )
             )
         return out
@@ -609,59 +650,72 @@ class HttpSource:
 
 
 # ====================== РАССЫЛКА ЛОТОВ ======================
+def _write_url(username: str) -> str:
+    clean = username.lstrip("@")
+    return f"https://t.me/{clean}?text={quote(WRITE_TEMPLATE_TEXT)}"
+
+
 def format_listing(l: Listing) -> str:
     name = f"{l.title} #{l.number}" if l.number else l.title
-    if l.nft_url:
-        head = f'🎁 <a href="{l.nft_url}">{html.escape(name)}</a>'
-    else:
-        head = f"🎁 {html.escape(name)}"
-    seller = f"@{html.escape(l.seller)}" if l.seller else "скрыт"
-    if l.price_ton is not None:
-        price = f"{l.price_ton:g} TON"
-    elif l.price_stars is not None:
-        price = f"{l.price_stars:,} ⭐"
-    else:
-        price = "цена не указана"
+    owner = f"@{html.escape(l.seller)}" if l.seller else "скрыт"
     lines = [
-        "🔥 <b>Новый лот в продаже!</b>",
-        "",
-        head,
-        f"👤 Продавец: {seller}",
-        f"💎 Цена: <b>{price}</b> · {html.escape(l.market)}",
+        "⚠️ <b>Лот отменён / снят с продажи!</b>"
+        if l.is_cancelled
+        else f"🎁 Подарок: <b>{html.escape(name)}</b>",
     ]
-    if l.attrs:
-        lines.append("🧬 Атрибуты: " + " | ".join(html.escape(a) for a in l.attrs))
+    if l.is_cancelled:
+        lines.append(f"🎁 Подарок: <b>{html.escape(name)}</b>")
+    if l.nft_url:
+        lines.append(f"🔗 Лот:\n{l.nft_url}")
+    lines.append(f"👤 Владелец: {owner}")
+    if l.price_ton is not None:
+        lines.append(f"💎 Цена: <b>{l.price_ton:g} TON</b>")
+    elif l.price_stars is not None:
+        lines.append(f"💎 Цена: <b>{l.price_stars:,} ⭐</b>")
     return "\n".join(lines)
 
 
 def kb_listing(l: Listing) -> InlineKeyboardMarkup | None:
-    row = []
+    rows: list[list[InlineKeyboardButton]] = []
     if l.seller:
-        row.append(
+        rows.append([
+            InlineKeyboardButton(text="Написать", url=_write_url(l.seller))
+        ])
+    bottom: list[InlineKeyboardButton] = []
+    if l.seller:
+        bottom.append(
             InlineKeyboardButton(
-                text="✉️ Написать продавцу", url=f"https://t.me/{l.seller}"
+                text="Владелец", url=f"https://t.me/{l.seller.lstrip('@')}"
             )
         )
     if l.nft_url:
-        row.append(InlineKeyboardButton(text="🎁 Открыть NFT", url=l.nft_url))
-    return InlineKeyboardMarkup(inline_keyboard=[row]) if row else None
+        bottom.append(InlineKeyboardButton(text="NFT-подарок", url=l.nft_url))
+    if bottom:
+        rows.append(bottom)
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
-async def send_listing(user_id: int, l: Listing):
+async def send_listing(user_id: int, l: Listing) -> bool:
     try:
         await bot.send_message(
             user_id,
             format_listing(l),
             reply_markup=kb_listing(l),
-            disable_web_page_preview=False,
+            link_preview_options=LinkPreviewOptions(
+                is_disabled=not bool(l.nft_url),
+                prefer_large_media=True,
+            ),
         )
+        return True
     except TelegramRetryAfter as e:
         await asyncio.sleep(e.retry_after)
-        await send_listing(user_id, l)
+        return await send_listing(user_id, l)
     except TelegramForbiddenError:
         db("UPDATE users SET live_on=0 WHERE user_id=?", (user_id,))
+        return False
     except TelegramBadRequest as e:
         logging.warning(f"[SEND] {user_id}: {e}")
+        return False
 
 
 async def broadcast(listings: list[Listing]):
@@ -671,13 +725,19 @@ async def broadcast(listings: list[Listing]):
             db("UPDATE users SET live_on=0 WHERE user_id=?", (uid,))
             continue
         prefs = get_prefs(uid)
-        for l in listings:
-            if matches(l, prefs):
-                await send_listing(uid, l)
-                await asyncio.sleep(SEND_DELAY)
+        matched = [l for l in listings if matches(l, prefs)]
+        if not matched:
+            continue
+        sent_count = 0
+        for l in matched:
+            if await send_listing(uid, l):
+                sent_count += 1
+            await asyncio.sleep(SEND_DELAY)
+        logging.info(f"[BROADCAST] user={uid}: отправлено {sent_count}/{len(matched)}")
 
 
 async def poller():
+    global PREV_ACTIVE_LISTINGS
     if not SOURCES:
         logging.warning(
             "[POLL] Источники не подключены: укажите TG_API_ID+TG_API_HASH или LISTINGS_URL."
@@ -695,9 +755,35 @@ async def poller():
                     logging.warning(f"[POLL] источник {src.name}: {e}")
             by_key = {l.key: l for l in all_listings}
             new_keys = await asyncio.to_thread(mark_new, list(by_key))
-            if warm and new_keys:
-                logging.info(f"[POLL] новых лотов: {len(new_keys)}")
-                await broadcast([by_key[k] for k in new_keys])
+
+            cancelled_items: list[Listing] = []
+            if warm and PREV_ACTIVE_LISTINGS:
+                for prev_key, prev_l in PREV_ACTIVE_LISTINGS.items():
+                    if prev_key not in by_key:
+                        c_item = Listing(
+                            key=f"cancel:{prev_l.key}",
+                            title=prev_l.title,
+                            number=prev_l.number,
+                            seller=prev_l.seller,
+                            price_ton=prev_l.price_ton,
+                            price_stars=prev_l.price_stars,
+                            market=prev_l.market,
+                            attrs=prev_l.attrs,
+                            nft_url=prev_l.nft_url,
+                            is_cancelled=True,
+                        )
+                        cancelled_items.append(c_item)
+                if cancelled_items:
+                    await asyncio.to_thread(record_cancelled, cancelled_items)
+
+            PREV_ACTIVE_LISTINGS = by_key
+
+            if warm and (new_keys or cancelled_items):
+                to_send = [by_key[k] for k in new_keys] + cancelled_items
+                logging.info(
+                    f"[POLL] новых: {len(new_keys)}, отменённых: {len(cancelled_items)}"
+                )
+                await broadcast(to_send)
             elif not warm:
                 warm = True
                 logging.info(f"[POLL] прогрев: запомнено {len(by_key)} лотов")
@@ -873,7 +959,7 @@ TEXT_START_UNPAID = (
     "<b>⚡ Добро пожаловать в Live-трекер NFT-подарков!</b>\n\n"
     "Ловите редкие и выгодные NFT-подарки сразу в момент выставления на"
     " продажу:\n"
-    "• 🎁 Мгновенные уведомления о новых лотах\n"
+    "• 🎁 Мгновенные уведомления о новых и снятых лотах\n"
     "• 👤 Прямая ссылка на продавца и карточку подарка\n"
     "• ⚙️ Гибкие фильтры по цене в TON и всем NFT-коллекциям\n\n"
     f"🔑 <b>Подписка на {SUB_DAYS} дней — {SUB_PRICE}</b>\n"
@@ -900,9 +986,9 @@ def main_text(user_id: int) -> str:
     p = get_prefs(user_id)
     live = p["live"]
     status = (
-        "🟢 <b>ВКЛЮЧЁН</b> — новые лоты прилетают сюда автоматически"
+        f"🟢 <b>ВКЛЮЧЁН</b> — шаг отправки <b>{SEND_DELAY:g} сек</b>"
         if live
-        else "⚪ <b>ВЫКЛЮЧЕН</b> — нажмите кнопку ниже для запуска"
+        else "⚪ <b>ВЫКЛЮЧЕН</b> — нажмите кнопку ниже или напишите <code>стоп</code>"
     )
     mx = "без лимита" if p["max"] >= MAX_PRICE_DEFAULT else f"{p['max']:g} TON"
     cols = p["cols"] or "все коллекции"
@@ -951,6 +1037,22 @@ async def need_sub(c: types.CallbackQuery) -> bool:
     return False
 
 
+async def _do_stop(m: types.Message, state: FSMContext):
+    await state.clear()
+    register_user(m.from_user.id, m.from_user.username)
+    if await guard_msg(m):
+        return
+    if not has_sub(m.from_user.id)[0]:
+        await m.answer(TEXT_NO_SUB, reply_markup=kb_welcome())
+        return
+    set_live_state(m.from_user.id, False)
+    await m.answer(
+        "🛑 <b>Live-поток остановлен.</b>\n\n"
+        "Новые лоты больше не будут приходить, пока не включишь поток снова.",
+        reply_markup=kb_main(m.from_user.id),
+    )
+
+
 # ====================== ХЭНДЛЕРЫ ПОЛЬЗОВАТЕЛЕЙ ======================
 @dp.callback_query(F.data == "noop")
 async def cb_noop(c: types.CallbackQuery):
@@ -969,22 +1071,11 @@ async def cmd_start(m: types.Message, state: FSMContext):
         await m.answer(TEXT_START_UNPAID, reply_markup=kb_welcome())
 
 
+# Стоп должен срабатывать в любом состоянии, включая FSM-ввод
 @dp.message(Command("stop"))
 @dp.message(F.text.casefold().in_({"стоп", "stop"}))
 async def cmd_stop(m: types.Message, state: FSMContext):
-    await state.clear()
-    register_user(m.from_user.id, m.from_user.username)
-    if await guard_msg(m):
-        return
-    if not has_sub(m.from_user.id)[0]:
-        await m.answer(TEXT_NO_SUB, reply_markup=kb_welcome())
-        return
-    set_live_state(m.from_user.id, False)
-    await m.answer(
-        "🛑 <b>Live-поток остановлен.</b>\n\n"
-        "Новые лоты больше не будут приходить, пока не включишь поток снова.",
-        reply_markup=kb_main(m.from_user.id),
-    )
+    await _do_stop(m, state)
 
 
 @dp.callback_query(F.data == "back_start")
@@ -1041,6 +1132,9 @@ async def cb_enter_promo(c: types.CallbackQuery, state: FSMContext):
 
 @dp.message(PromoStates.waiting_code)
 async def fsm_promo_code(m: types.Message, state: FSMContext):
+    if (m.text or "").strip().casefold() in {"стоп", "stop", "/stop"}:
+        await _do_stop(m, state)
+        return
     await state.clear()
     register_user(m.from_user.id, m.from_user.username)
     if await guard_msg(m):
@@ -1102,6 +1196,9 @@ async def cb_fl_min(c: types.CallbackQuery, state: FSMContext):
 
 @dp.message(FilterStates.waiting_min)
 async def fsm_fl_min(m: types.Message, state: FSMContext):
+    if (m.text or "").strip().casefold() in {"стоп", "stop", "/stop"}:
+        await _do_stop(m, state)
+        return
     if await guard_msg(m):
         await state.clear()
         return
@@ -1135,6 +1232,9 @@ async def cb_fl_max(c: types.CallbackQuery, state: FSMContext):
 
 @dp.message(FilterStates.waiting_max)
 async def fsm_fl_max(m: types.Message, state: FSMContext):
+    if (m.text or "").strip().casefold() in {"стоп", "stop", "/stop"}:
+        await _do_stop(m, state)
+        return
     if await guard_msg(m):
         await state.clear()
         return
@@ -1215,6 +1315,9 @@ async def cb_fl_cols_text(c: types.CallbackQuery, state: FSMContext):
 
 @dp.message(FilterStates.waiting_cols)
 async def fsm_fl_cols(m: types.Message, state: FSMContext):
+    if (m.text or "").strip().casefold() in {"стоп", "stop", "/stop"}:
+        await _do_stop(m, state)
+        return
     await state.clear()
     if await guard_msg(m):
         return
@@ -1327,8 +1430,13 @@ async def cmd_stats(m: types.Message):
         return
     total_u = db("SELECT COUNT(*) FROM users", one=True)[0]
     live_u = db("SELECT COUNT(*) FROM users WHERE live_on=1", one=True)[0]
+    canc_cnt = db("SELECT COUNT(*) FROM cancelled_listings", one=True)[0]
     await m.answer(
-        f"📊 <b>Статистика</b>\n\nПользователей: <b>{total_u}</b>\nLive-поток включён: <b>{live_u}</b>\nКоллекций известно: <b>{len(KNOWN_COLLECTIONS)}</b>"
+        f"📊 <b>Статистика</b>\n\n"
+        f"Пользователей: <b>{total_u}</b>\n"
+        f"Live-поток включён: <b>{live_u}</b>\n"
+        f"Снятых/отменённых лотов зафиксировано: <b>{canc_cnt}</b>\n"
+        f"Коллекций известно: <b>{len(KNOWN_COLLECTIONS)}</b>"
     )
 
 
