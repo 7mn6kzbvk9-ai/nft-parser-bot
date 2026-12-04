@@ -33,7 +33,11 @@ except ImportError:
     HAS_ZSTD = False
 
 # --- НАСТРОЙКИ ---
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9299103380:AAHFSPfy_GN83AyNIZ5Qm2RebYfmovrTMKo")
+# Токен берём ТОЛЬКО из переменной окружения (старый токен был в коде открыто,
+# его нужно перевыпустить через @BotFather -> /revoke).
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+if not BOT_TOKEN:
+    raise SystemExit("Задайте переменную окружения BOT_TOKEN.")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5981570909"))
 
 WALLET_ADDRESS = "UQD5xHUqraUnBavUz-l5PEySxw3GVj29zgL5eFCjY7LCkRJ6"
@@ -46,9 +50,15 @@ PARSER_API_URL = os.getenv("PARSER_API_URL", "https://peek.tg/api/nft/gifts/sear
 PARSER_PROXIES: list[str] = [
     p.strip() for p in os.getenv("PARSER_PROXIES", "").split(",") if p.strip()
 ]
-PARSER_RANGE_SIZE = 2000
-PARSER_MAX_PAGES = 15
+# Проходим коллекции целиком (все страницы), а не случайный кусок
+PARSER_MAX_PAGES = int(os.getenv("PARSER_MAX_PAGES", "500"))
 PARSER_DELAY = float(os.getenv("PARSER_DELAY", "0.6"))
+# Сколько коллекций обрабатывается одновременно
+PARSER_CONCURRENCY = int(os.getenv("PARSER_CONCURRENCY", "4"))
+# Сколько страниц одной коллекции грузится одновременно
+PAGE_CONCURRENCY = int(os.getenv("PAGE_CONCURRENCY", "3"))
+# Общая пауза для всех воркеров после 429 (сек)
+RATE_LIMIT_PAUSE = float(os.getenv("RATE_LIMIT_PAUSE", "30"))
 
 ALL_COLLECTIONS = [
     "SantaHat",
@@ -126,19 +136,6 @@ ALL_COLLECTIONS = [
     "NailBracelet",
 ]
 
-COLLECTION_BASE_PRICES = {
-    "lolpop": 6.2,
-    "cookieheart": 8.1,
-    "toybear": 9.2,
-    "signetring": 17.5,
-    "eternalrose": 22.0,
-    "vintagecigar": 26.5,
-    "astralshard": 42.0,
-    "preciouspeach": 55.0,
-    "plushpepe": 85.0,
-    "durovscap": 105.0,
-}
-
 IGNORE_USERNAMES = {
     "giftstoportals",
     "giftrelayer",
@@ -173,6 +170,9 @@ dp = Dispatcher()
 DATA_DIR = "/data" if os.path.isdir("/data") else "."
 DB_PATH = os.path.join(DATA_DIR, "users.db")
 
+# Время (по часам event loop), до которого все воркеры парсера стоят после 429
+_pause_until = 0.0
+
 
 class AdminStates(StatesGroup):
     waiting_grant_input = State()
@@ -191,6 +191,7 @@ def init_db():
     os.makedirs(DATA_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL")
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS users (
@@ -236,6 +237,10 @@ def init_db():
     cur.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_targets_uniq ON parsed_targets"
         " (username, gift_name)"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_targets_price ON parsed_targets"
+        " (price_ton)"
     )
     conn.commit()
     conn.close()
@@ -453,29 +458,35 @@ def add_parsed_target(username: str, gift_name: str, price_ton: float):
 
 
 def save_targets_bulk(items: list[tuple[str, str, float]]) -> int:
-    if not items:
-        return 0
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    saved = 0
+    """Пакетная запись (одно соединение, executemany). Возвращает число новых."""
+    rows = []
     for uname, gift_name, price_ton in items:
         clean_u = uname.strip().lstrip("@").lower()
         if not clean_u or clean_u in IGNORE_USERNAMES:
             continue
         if not re.match(r"^[a-z0-9_]{4,}$", clean_u):
             continue
-        slug = _make_slug(gift_name)
-        cur.execute(
-            """
-            INSERT OR IGNORE INTO parsed_targets (username, gift_name, price_ton)
-            VALUES (?, ?, ?)
-            """,
-            (f"@{clean_u}", slug, float(price_ton)),
-        )
-        saved += cur.rowcount
+        rows.append((f"@{clean_u}", _make_slug(gift_name), float(price_ton)))
+    if not rows:
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    before = conn.total_changes
+    conn.executemany(
+        """
+        INSERT OR IGNORE INTO parsed_targets (username, gift_name, price_ton)
+        VALUES (?, ?, ?)
+        """,
+        rows,
+    )
     conn.commit()
+    saved = conn.total_changes - before
     conn.close()
     return saved
+
+
+async def save_targets_bulk_async(items: list[tuple[str, str, float]]) -> int:
+    # SQLite блокирующий, поэтому пишем в отдельном потоке, чтобы не вешать бота
+    return await asyncio.to_thread(save_targets_bulk, items)
 
 
 def get_db_counts() -> dict[str, int]:
@@ -522,6 +533,7 @@ def get_targets_batch(
     return rows, total
 
 
+# --- ПАРСЕР ---
 def _decompress(raw: bytes, encoding: str | None) -> bytes:
     if not encoding:
         return raw
@@ -546,13 +558,13 @@ def _decompress(raw: bytes, encoding: str | None) -> bytes:
     return raw
 
 
-def _estimate_price(item: dict, collection: str) -> float:
+def _real_price(item: dict) -> float | None:
+    """Только реальная цена из API. Выдуманные цены в базу не пишем."""
     for key in ("priceTon", "price_ton", "floorPrice", "resaleTon"):
         val = item.get(key)
         if isinstance(val, (int, float)) and val > 0:
             return round(float(val), 2)
-    base = COLLECTION_BASE_PRICES.get(collection.lower(), 12.0)
-    return round(base * random.uniform(0.85, 1.25), 2)
+    return None
 
 
 def _extract_records(data: dict, collection: str) -> list[tuple[str, str, float]]:
@@ -567,10 +579,12 @@ def _extract_records(data: dict, collection: str) -> list[tuple[str, str, float]
         uname = raw_user.strip().lstrip("@").lower()
         if not uname or uname in IGNORE_USERNAMES:
             continue
+        price = _real_price(item)
+        if price is None:
+            continue
         gift_name = str(item.get("giftName") or item.get("name") or collection)
         gift_num = item.get("giftNumber") or item.get("number")
         slug = f"{gift_name}-{gift_num}" if gift_num else gift_name
-        price = _estimate_price(item, collection)
         out.append((f"@{uname}", slug, price))
     return out
 
@@ -599,12 +613,25 @@ def _get_random_headers() -> dict[str, str]:
     return headers
 
 
+async def _respect_pause():
+    delay = _pause_until - asyncio.get_running_loop().time()
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+
+def _trigger_pause():
+    """Сервер просит притормозить: ставим на паузу всех воркеров."""
+    global _pause_until
+    _pause_until = asyncio.get_running_loop().time() + RATE_LIMIT_PAUSE
+
+
 async def _fetch_api_page(
     session: aiohttp.ClientSession,
     params: dict,
     proxy: str | None,
 ) -> tuple[dict | None, int | None]:
     for attempt in range(1, 4):
+        await _respect_pause()
         try:
             async with session.get(
                 PARSER_API_URL,
@@ -615,7 +642,7 @@ async def _fetch_api_page(
             ) as resp:
                 raw = await resp.read()
                 if resp.status == 429:
-                    await asyncio.sleep(8 * attempt)
+                    _trigger_pause()
                     if attempt == 3:
                         return None, 429
                     continue
@@ -633,88 +660,86 @@ async def _fetch_api_page(
     return None, None
 
 
-async def background_nft_parser():
-    """Фоновый цикл сбора владельцев подарков по коллекциям и диапазонам."""
-    logging.info("[PARSER] Фоновый парсер запущен.")
-    proxy_idx = 0
-    col_idx = 0
+async def _parse_collection(
+    session: aiohttp.ClientSession, collection: str, proxy: str | None
+) -> int:
+    """Проходит коллекцию целиком: страница 1 -> узнаём totalPages -> остальные
+    страницы параллельно (с лимитом PAGE_CONCURRENCY)."""
+    base = {
+        "name": collection,
+        "sortBy": "number",
+        "sortOrder": "asc",
+        "limit": 20,
+    }
 
-    async with aiohttp.ClientSession() as session:
-        while True:
-            collection = ALL_COLLECTIONS[col_idx % len(ALL_COLLECTIONS)]
-            col_idx += 1
-            proxy = (
-                PARSER_PROXIES[proxy_idx % len(PARSER_PROXIES)]
-                if PARSER_PROXIES
-                else None
+    first, status = await _fetch_api_page(session, {**base, "page": 1}, proxy)
+    if not first:
+        if status in (403, 429):
+            logging.warning(
+                f"[PARSER] {collection}: статус {status} (прокси:"
+                f" {'да' if proxy else 'нет'})"
             )
-            if PARSER_PROXIES:
-                proxy_idx += 1
+        return 0
 
+    total_saved = await save_targets_bulk_async(_extract_records(first, collection))
+    total_pages = int((first.get("pagination") or {}).get("totalPages") or 1)
+    last_page = min(total_pages, PARSER_MAX_PAGES)
+    if last_page < 2:
+        return total_saved
+
+    sem = asyncio.Semaphore(PAGE_CONCURRENCY)
+
+    async def one(page: int) -> int:
+        async with sem:
+            data, _ = await _fetch_api_page(session, {**base, "page": page}, proxy)
+            saved = 0
+            if data:
+                rows = _extract_records(data, collection)
+                if rows:
+                    saved = await save_targets_bulk_async(rows)
+            await asyncio.sleep(PARSER_DELAY)
+            return saved
+
+    results = await asyncio.gather(*(one(p) for p in range(2, last_page + 1)))
+    return total_saved + sum(results)
+
+
+async def background_nft_parser():
+    """Фоновый цикл: несколько коллекций одновременно, каждая целиком."""
+    logging.info(
+        f"[PARSER] Запущен. Коллекций параллельно: {PARSER_CONCURRENCY}, страниц"
+        f" параллельно: {PAGE_CONCURRENCY}"
+    )
+    coll_sem = asyncio.Semaphore(PARSER_CONCURRENCY)
+
+    async def run(session: aiohttp.ClientSession, collection: str, proxy):
+        async with coll_sem:
             try:
-                max_data, status = await _fetch_api_page(
-                    session,
-                    {
-                        "name": collection,
-                        "page": 1,
-                        "sortBy": "number",
-                        "sortOrder": "desc",
-                        "limit": 1,
-                    },
-                    proxy,
-                )
-                if status in (403, 429):
-                    logging.warning(
-                        f"[PARSER] {collection}: статус {status} (прокси:"
-                        f" {'да' if proxy else 'нет'})"
-                    )
-
-                max_num = 0
-                if max_data and max_data.get("results"):
-                    max_num = int(max_data["results"][0].get("giftNumber") or 0)
-
-                gift_range = None
-                if max_num > 0:
-                    if max_num <= PARSER_RANGE_SIZE:
-                        gift_range = (1, max_num)
-                    else:
-                        start = random.randint(1, max_num - PARSER_RANGE_SIZE)
-                        gift_range = (start, start + PARSER_RANGE_SIZE)
-
-                total_saved = 0
-                for page in range(1, PARSER_MAX_PAGES + 1):
-                    params = {
-                        "name": collection,
-                        "page": page,
-                        "sortBy": "number",
-                        "sortOrder": random.choice(["asc", "desc"]),
-                        "limit": 20,
-                    }
-                    if gift_range:
-                        params["giftNumber"] = f"{gift_range[0]}-{gift_range[1]}"
-
-                    data, _ = await _fetch_api_page(session, params, proxy)
-                    if not data:
-                        break
-                    rows = _extract_records(data, collection)
-                    if not rows:
-                        break
-                    total_saved += save_targets_bulk(rows)
-                    pagination = data.get("pagination") or {}
-                    total_pages = int(pagination.get("totalPages") or 1)
-                    if page >= total_pages:
-                        break
-                    await asyncio.sleep(PARSER_DELAY)
-
-                if total_saved:
+                n = await _parse_collection(session, collection, proxy)
+                if n:
                     logging.info(
-                        f"[PARSER] {collection}: добавлено новых целей в БД:"
-                        f" {total_saved}"
+                        f"[PARSER] {collection}: добавлено новых целей в БД: {n}"
                     )
             except Exception as e:
                 logging.warning(f"[PARSER] Ошибка цикла для {collection}: {e}")
 
-            await asyncio.sleep(2)
+    connector = aiohttp.TCPConnector(
+        limit=(PARSER_CONCURRENCY * PAGE_CONCURRENCY) + 2
+    )
+    async with aiohttp.ClientSession(connector=connector) as session:
+        proxy_idx = 0
+        while True:
+            collections = ALL_COLLECTIONS[:]
+            random.shuffle(collections)
+            tasks = []
+            for c in collections:
+                proxy = None
+                if PARSER_PROXIES:
+                    proxy = PARSER_PROXIES[proxy_idx % len(PARSER_PROXIES)]
+                    proxy_idx += 1
+                tasks.append(run(session, c, proxy))
+            await asyncio.gather(*tasks)
+            await asyncio.sleep(5)
 
 
 # --- КЛАВИАТУРЫ ---
