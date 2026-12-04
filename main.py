@@ -41,7 +41,8 @@ TG_SESSION = os.getenv("TG_SESSION", "tracker_session").strip()
 LISTINGS_URL = os.getenv("LISTINGS_URL", "").strip()
 LISTINGS_PROXY = os.getenv("LISTINGS_PROXY", "").strip() or None
 
-POLL_DELAY = float(os.getenv("POLL_DELAY", "5"))
+POLL_DELAY = float(os.getenv("POLL_DELAY", "1"))
+SEND_DELAY = float(os.getenv("SEND_DELAY", "1.0"))
 MAX_PRICE_DEFAULT = 100000.0
 COLS_PER_PAGE = 14
 
@@ -673,7 +674,7 @@ async def broadcast(listings: list[Listing]):
         for l in listings:
             if matches(l, prefs):
                 await send_listing(uid, l)
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(SEND_DELAY)
 
 
 async def poller():
