@@ -44,6 +44,7 @@ LISTINGS_PROXY = os.getenv("LISTINGS_PROXY", "").strip() or None
 
 POLL_DELAY = float(os.getenv("POLL_DELAY", "6"))
 SEND_DELAY = float(os.getenv("SEND_DELAY", "2.5"))
+SEARCH_NOW_LIMIT = 10
 MAX_PRICE_DEFAULT = 100000.0
 COLS_PER_PAGE = 14
 
@@ -851,6 +852,11 @@ def kb_main(user_id: int) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text="🔍 Найти сейчас", callback_data="search_now"
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="⚙️ Настройка фильтров", callback_data="menu_filters"
                 )
             ],
@@ -1162,6 +1168,47 @@ async def cb_live_toggle(c: types.CallbackQuery):
     except TelegramBadRequest:
         await c.message.answer(new_text, reply_markup=new_kb)
     await c.answer("Live-поток включён" if new_val else "Live-поток остановлен")
+
+
+@dp.callback_query(F.data == "search_now")
+async def cb_search_now(c: types.CallbackQuery):
+    if await guard_cb(c) or await need_sub(c):
+        return
+    if not SOURCES:
+        await c.answer("Источник лотов не подключён", show_alert=True)
+        await c.message.answer(
+            "❌ Источник лотов не подключён, искать нечего. Проверьте запуск бота"
+            " (TG_API_ID / TG_API_HASH) и строку <code>[INIT]</code> в логе."
+        )
+        return
+
+    await c.answer("Ищу лоты…")
+    prefs = get_prefs(c.from_user.id)
+
+    listings = list(PREV_ACTIVE_LISTINGS.values())
+    if not listings:
+        for src in SOURCES:
+            try:
+                listings += await src.fetch()
+            except Exception as e:
+                logging.warning(f"[SEARCH] источник {src.name}: {e}")
+
+    found = [l for l in listings if matches(l, prefs)]
+    if not found:
+        await c.message.answer(
+            "😕 По вашим фильтрам лотов сейчас нет.\n"
+            "Расширьте диапазон цены или сбросьте коллекции в «⚙️ Настройка фильтров»."
+        )
+        return
+
+    found.sort(key=lambda l: (l.price_ton is None, l.price_ton or 0))
+    shown = found[:SEARCH_NOW_LIMIT]
+    await c.message.answer(
+        f"🔍 Найдено лотов: <b>{len(found)}</b>. Показываю первые {len(shown)}:"
+    )
+    for l in shown:
+        await send_listing(c.from_user.id, l)
+        await asyncio.sleep(SEND_DELAY)
 
 
 @dp.callback_query(F.data == "menu_filters")
