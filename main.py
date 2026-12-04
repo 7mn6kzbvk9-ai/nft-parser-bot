@@ -658,20 +658,13 @@ def _write_url(username: str) -> str:
 def format_listing(l: Listing) -> str:
     name = f"{l.title} #{l.number}" if l.number else l.title
     owner = f"@{html.escape(l.seller)}" if l.seller else "скрыт"
-    lines = [
-        "⚠️ <b>Лот отменён / снят с продажи!</b>"
-        if l.is_cancelled
-        else f"🎁 Подарок: <b>{html.escape(name)}</b>",
-    ]
+    lines: list[str] = []
     if l.is_cancelled:
-        lines.append(f"🎁 Подарок: <b>{html.escape(name)}</b>")
+        lines.append("⚠️ <b>Лот отменён / снят с продажи!</b>")
+    lines.append(f"🎁 Подарок: <b>{html.escape(name)}</b>")
     if l.nft_url:
         lines.append(f"🔗 Лот:\n{l.nft_url}")
     lines.append(f"👤 Владелец: {owner}")
-    if l.price_ton is not None:
-        lines.append(f"💎 Цена: <b>{l.price_ton:g} TON</b>")
-    elif l.price_stars is not None:
-        lines.append(f"💎 Цена: <b>{l.price_stars:,} ⭐</b>")
     return "\n".join(lines)
 
 
@@ -730,6 +723,8 @@ async def broadcast(listings: list[Listing]):
             continue
         sent_count = 0
         for l in matched:
+            if not get_prefs(uid)["live"]:
+                break
             if await send_listing(uid, l):
                 sent_count += 1
             await asyncio.sleep(SEND_DELAY)
@@ -1011,7 +1006,7 @@ def filters_text(user_id: int) -> str:
         f"• 📉 Цена от: <b>{p['min']:g} TON</b>\n"
         f"• 📈 Цена до: <b>{mx}</b>\n"
         f"• 🎁 Коллекции: <b>{html.escape(cols)}</b>\n\n"
-        "<i>Быстрые диапазоны: 5–10, 10–30, 30–500 TON. Команда /stop или «стоп» — пауза.</i>"
+        "<i>Быстрые диапазоны: 5–10, 10–30, 30–500 TON. Кнопка или «стоп» — пауза.</i>"
     )
 
 
@@ -1071,7 +1066,6 @@ async def cmd_start(m: types.Message, state: FSMContext):
         await m.answer(TEXT_START_UNPAID, reply_markup=kb_welcome())
 
 
-# Стоп должен срабатывать в любом состоянии, включая FSM-ввод
 @dp.message(Command("stop"))
 @dp.message(F.text.casefold().in_({"стоп", "stop"}))
 async def cmd_stop(m: types.Message, state: FSMContext):
@@ -1084,11 +1078,19 @@ async def cb_back(c: types.CallbackQuery, state: FSMContext):
     if await guard_cb(c):
         return
     if has_sub(c.from_user.id)[0]:
-        await c.message.edit_text(
-            main_text(c.from_user.id), reply_markup=kb_main(c.from_user.id)
-        )
+        try:
+            await c.message.edit_text(
+                main_text(c.from_user.id), reply_markup=kb_main(c.from_user.id)
+            )
+        except TelegramBadRequest:
+            await c.message.answer(
+                main_text(c.from_user.id), reply_markup=kb_main(c.from_user.id)
+            )
     else:
-        await c.message.edit_text(TEXT_START_UNPAID, reply_markup=kb_welcome())
+        try:
+            await c.message.edit_text(TEXT_START_UNPAID, reply_markup=kb_welcome())
+        except TelegramBadRequest:
+            await c.message.answer(TEXT_START_UNPAID, reply_markup=kb_welcome())
     await c.answer()
 
 
@@ -1150,9 +1152,12 @@ async def cb_live_toggle(c: types.CallbackQuery):
     cur = get_prefs(c.from_user.id)["live"]
     new_val = 0 if cur else 1
     set_live_state(c.from_user.id, bool(new_val))
-    await c.message.edit_text(
-        main_text(c.from_user.id), reply_markup=kb_main(c.from_user.id)
-    )
+    new_text = main_text(c.from_user.id)
+    new_kb = kb_main(c.from_user.id)
+    try:
+        await c.message.edit_text(new_text, reply_markup=new_kb)
+    except TelegramBadRequest:
+        await c.message.answer(new_text, reply_markup=new_kb)
     await c.answer("Live-поток включён" if new_val else "Live-поток остановлен")
 
 
