@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import os
@@ -531,7 +532,9 @@ class HttpSource:
                 or ""
             )
             seller = str(seller).replace("t.me/", "").lstrip("@")
-            title = str(it.get("name") or it.get("title") or it.get("giftName") or "Gift")
+            title = str(
+                it.get("name") or it.get("title") or it.get("giftName") or "Gift"
+            )
             _register_collection_name(title)
             num = str(it.get("number") or it.get("giftNumber") or it.get("num") or "")
             slug = str(it.get("slug") or "") or (
@@ -559,7 +562,9 @@ class HttpSource:
                 proxy=LISTINGS_PROXY,
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as r:
-                return r.status, (await r.json(content_type=None) if r.status == 200 else None)
+                return r.status, (
+                    await r.json(content_type=None) if r.status == 200 else None
+                )
 
     async def fetch(self) -> list[Listing]:
         status, data = await self._get()
@@ -609,7 +614,11 @@ def format_listing(l: Listing) -> str:
 def kb_listing(l: Listing) -> InlineKeyboardMarkup | None:
     row = []
     if l.seller:
-        row.append(InlineKeyboardButton(text="✉️ Написать продавцу", url=f"https://t.me/{l.seller}"))
+        row.append(
+            InlineKeyboardButton(
+                text="✉️ Написать продавцу", url=f"https://t.me/{l.seller}"
+            )
+        )
     if l.nft_url:
         row.append(InlineKeyboardButton(text="🎁 Открыть NFT", url=l.nft_url))
     return InlineKeyboardMarkup(inline_keyboard=[row]) if row else None
@@ -647,7 +656,9 @@ async def broadcast(listings: list[Listing]):
 
 async def poller():
     if not SOURCES:
-        logging.warning("[POLL] Источники не подключены: укажите TG_API_ID+TG_API_HASH или LISTINGS_URL.")
+        logging.warning(
+            "[POLL] Источники не подключены: укажите TG_API_ID+TG_API_HASH или LISTINGS_URL."
+        )
         return
     logging.info("[POLL] Live-трекер запущен.")
     warm = False
@@ -676,8 +687,16 @@ async def poller():
 def kb_welcome() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"💎 Оформить подписку ({SUB_PRICE})", callback_data="pay_menu")],
-            [InlineKeyboardButton(text="🎟 Активировать промокод", callback_data="enter_promo")],
+            [
+                InlineKeyboardButton(
+                    text=f"💎 Оформить подписку ({SUB_PRICE})", callback_data="pay_menu"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🎟 Активировать промокод", callback_data="enter_promo"
+                )
+            ],
         ]
     )
 
@@ -694,8 +713,17 @@ def kb_pay() -> InlineKeyboardMarkup:
 def kb_write_admin() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"✉️ Отправить чек @{ADMIN_USERNAME}", url=f"https://t.me/{ADMIN_USERNAME}")],
-            [InlineKeyboardButton(text="🔙 Вернуться к реквизитам", callback_data="pay_menu")],
+            [
+                InlineKeyboardButton(
+                    text=f"✉️ Отправить чек @{ADMIN_USERNAME}",
+                    url=f"https://t.me/{ADMIN_USERNAME}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔙 Вернуться к реквизитам", callback_data="pay_menu"
+                )
+            ],
         ]
     )
 
@@ -706,13 +734,23 @@ def kb_main(user_id: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🔴 Live-поток: ВКЛ (остановить)" if live else "🟢 Запустить Live-поток",
+                    text=(
+                        "🔴 Live-поток: ВКЛ (остановить)"
+                        if live
+                        else "🟢 Запустить Live-поток"
+                    ),
                     callback_data="live_toggle",
                 )
             ],
-            [InlineKeyboardButton(text="⚙️ Настройка фильтров", callback_data="menu_filters")],
             [
-                InlineKeyboardButton(text="👤 Мой профиль", callback_data="menu_profile"),
+                InlineKeyboardButton(
+                    text="⚙️ Настройка фильтров", callback_data="menu_filters"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="👤 Мой профиль", callback_data="menu_profile"
+                ),
                 InlineKeyboardButton(text="🎟 Промокод", callback_data="enter_promo"),
             ],
         ]
@@ -726,9 +764,21 @@ def kb_filters() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📉 Цена от (TON)", callback_data="fl_min"),
                 InlineKeyboardButton(text="📈 Цена до (TON)", callback_data="fl_max"),
             ],
-            [InlineKeyboardButton(text="🎁 Выбрать NFT-коллекции", callback_data="fl_cols_page:0")],
-            [InlineKeyboardButton(text="✍️ Ввести коллекции текстом", callback_data="fl_cols_text")],
-            [InlineKeyboardButton(text="♻️ Сбросить все фильтры", callback_data="fl_reset")],
+            [
+                InlineKeyboardButton(
+                    text="🎁 Выбрать NFT-коллекции", callback_data="fl_cols_page:0"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✍️ Ввести коллекции текстом", callback_data="fl_cols_text"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="♻️ Сбросить все фильтры", callback_data="fl_reset"
+                )
+            ],
             [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_start")],
         ]
     )
@@ -747,7 +797,9 @@ def kb_collections_picker(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
     for idx, name in enumerate(chunk, start=start):
         is_on = _norm(name) in selected_norms
         label = f"{'✅' if is_on else '▫️'} {name}"
-        pair.append(InlineKeyboardButton(text=label, callback_data=f"fl_col_tog:{idx}:{page}"))
+        pair.append(
+            InlineKeyboardButton(text=label, callback_data=f"fl_col_tog:{idx}:{page}")
+        )
         if len(pair) == 2:
             rows.append(pair)
             pair = []
@@ -756,14 +808,26 @@ def kb_collections_picker(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
 
     nav: list[InlineKeyboardButton] = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"fl_cols_page:{page - 1}"))
-    nav.append(InlineKeyboardButton(text=f"📄 {page + 1}/{max_page + 1}", callback_data="noop"))
+        nav.append(
+            InlineKeyboardButton(
+                text="◀️ Назад", callback_data=f"fl_cols_page:{page - 1}"
+            )
+        )
+    nav.append(
+        InlineKeyboardButton(text=f"📄 {page + 1}/{max_page + 1}", callback_data="noop")
+    )
     if page < max_page:
-        nav.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"fl_cols_page:{page + 1}"))
+        nav.append(
+            InlineKeyboardButton(
+                text="Вперёд ▶️", callback_data=f"fl_cols_page:{page + 1}"
+            )
+        )
     rows.append(nav)
 
     rows.append([
-        InlineKeyboardButton(text="🌐 Выбрать все (сбросить)", callback_data=f"fl_col_all:{page}"),
+        InlineKeyboardButton(
+            text="🌐 Выбрать все (сбросить)", callback_data=f"fl_col_all:{page}"
+        ),
         InlineKeyboardButton(text="✅ Готово", callback_data="menu_filters"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -772,13 +836,15 @@ def kb_collections_picker(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
 TEXT_BANNED = "<b>🚫 Ваш доступ к боту заблокирован.</b>"
 TEXT_NO_SUB = (
     "<b>🔒 Доступ только по активной подписке</b>\n\n"
-    "Оформите подписку, чтобы получать новые NFT-лоты в реальном времени и настраивать фильтры.\n\n"
+    "Оформите подписку, чтобы получать новые NFT-лоты в реальном времени и"
+    " настраивать фильтры.\n\n"
     f"⏳ Срок действия: <b>{SUB_DAYS} дней</b>\n"
     f"💎 Стоимость: <b>{SUB_PRICE}</b>"
 )
 TEXT_START_UNPAID = (
     "<b>⚡ Добро пожаловать в Live-трекер NFT-подарков!</b>\n\n"
-    "Ловите редкие и выгодные NFT-подарки сразу в момент выставления на продажу:\n"
+    "Ловите редкие и выгодные NFT-подарки сразу в момент выставления на"
+    " продажу:\n"
     "• 🎁 Мгновенные уведомления о новых лотах\n"
     "• 👤 Прямая ссылка на продавца и карточку подарка\n"
     "• ⚙️ Гибкие фильтры по цене в TON и всем NFT-коллекциям\n\n"
@@ -805,7 +871,11 @@ TEXT_PAID = (
 def main_text(user_id: int) -> str:
     p = get_prefs(user_id)
     live = p["live"]
-    status = "🟢 <b>ВКЛЮЧЁН</b> — новые лоты прилетают сюда автоматически" if live else "⚪ <b>ВЫКЛЮЧЕН</b> — нажмите кнопку ниже для запуска"
+    status = (
+        "🟢 <b>ВКЛЮЧЁН</b> — новые лоты прилетают сюда автоматически"
+        if live
+        else "⚪ <b>ВЫКЛЮЧЕН</b> — нажмите кнопку ниже для запуска"
+    )
     mx = "без лимита" if p["max"] >= MAX_PRICE_DEFAULT else f"{p['max']:g} TON"
     cols = p["cols"] or "все коллекции"
     return (
@@ -877,7 +947,9 @@ async def cb_back(c: types.CallbackQuery, state: FSMContext):
     if await guard_cb(c):
         return
     if has_sub(c.from_user.id)[0]:
-        await c.message.edit_text(main_text(c.from_user.id), reply_markup=kb_main(c.from_user.id))
+        await c.message.edit_text(
+            main_text(c.from_user.id), reply_markup=kb_main(c.from_user.id)
+        )
     else:
         await c.message.edit_text(TEXT_START_UNPAID, reply_markup=kb_welcome())
     await c.answer()
@@ -950,7 +1022,9 @@ async def cb_live(c: types.CallbackQuery):
         return
     new = 0 if get_prefs(c.from_user.id)["live"] else 1
     db("UPDATE users SET live_on=? WHERE user_id=?", (new, c.from_user.id))
-    await c.message.edit_text(main_text(c.from_user.id), reply_markup=kb_main(c.from_user.id))
+    await c.message.edit_text(
+        main_text(c.from_user.id), reply_markup=kb_main(c.from_user.id)
+    )
     await c.answer("Live-поток включён" if new else "Live-поток остановлен")
 
 
@@ -1026,7 +1100,9 @@ async def cb_fl_min(c: types.CallbackQuery, state: FSMContext):
     if await guard_cb(c) or await need_sub(c):
         return
     await state.set_state(FilterStates.waiting_min)
-    await c.message.answer("📉 Введите минимальную цену в TON (например <code>5</code> или <code>0</code>):")
+    await c.message.answer(
+        "📉 Введите минимальную цену в TON (например <code>5</code> или <code>0</code>):"
+    )
     await c.answer()
 
 
@@ -1047,7 +1123,10 @@ async def cb_fl_max(c: types.CallbackQuery, state: FSMContext):
     if await guard_cb(c) or await need_sub(c):
         return
     await state.set_state(FilterStates.waiting_max)
-    await c.message.answer("📈 Введите максимальную цену в TON (например <code>50</code> или <code>0</code> для снятия лимита):")
+    await c.message.answer(
+        "📈 Введите максимальную цену в TON (например <code>50</code> или"
+        " <code>0</code> для снятия лимита):"
+    )
     await c.answer()
 
 
@@ -1071,8 +1150,8 @@ async def cb_fl_cols(c: types.CallbackQuery, state: FSMContext):
         return
     await state.set_state(FilterStates.waiting_cols)
     await c.message.answer(
-        "✍️ Введите названия коллекций через запятую (например <code>Plush Pepe, Durov's Cap</code>) "
-        "или <code>все</code> для сброса:"
+        "✍️ Введите названия коллекций через запятую (например <code>Plush"
+        " Pepe, Durov's Cap</code>) или <code>все</code> для сброса:"
     )
     await c.answer()
 
@@ -1109,7 +1188,10 @@ async def cmd_debug_source(m: types.Message):
     if not is_admin(m.from_user.id):
         return
     if not SOURCES:
-        await m.answer("⚠️ Источники не подключены (проверьте TG_API_ID/TG_API_HASH или LISTINGS_URL).")
+        await m.answer(
+            "⚠️ Источники не подключены (проверьте TG_API_ID/TG_API_HASH или"
+            " LISTINGS_URL)."
+        )
         return
     parts = []
     for src in SOURCES:
@@ -1128,7 +1210,9 @@ async def cmd_grant(m: types.Message, command: CommandObject):
     uid = int(parts[0])
     days = int(parts[1]) if len(parts) > 1 else SUB_DAYS
     until = extend_sub(uid, days)
-    await m.answer(f"✅ Выдана подписка <code>{uid}</code> на {days} дн. (до <b>{until}</b>).")
+    await m.answer(
+        f"✅ Выдана подписка <code>{uid}</code> на {days} дн. (до <b>{until}</b>)."
+    )
 
 
 @dp.message(Command("revoke"))
