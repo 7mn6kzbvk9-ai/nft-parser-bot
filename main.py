@@ -33,10 +33,9 @@ except ImportError:
     HAS_ZSTD = False
 
 # --- НАСТРОЙКИ ---
-# Токен берём ТОЛЬКО из переменной окружения (старый токен был в коде открыто,
-# его нужно перевыпустить через @BotFather -> /revoke).
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9299103380:AAHFSPfy_GN83AyNIZ5Qm2RebYfmovrTMKo")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5981570909"))
+
 WALLET_ADDRESS = "UQD5xHUqraUnBavUz-l5PEySxw3GVj29zgL5eFCjY7LCkRJ6"
 ADMIN_USERNAME = "fr7gment"
 SUB_DAYS = 90
@@ -158,6 +157,7 @@ QUICK_SEARCH_MODES = {
     "easy": {"title": "🟢 Лёгкий поиск", "min_ton": 5.0, "max_ton": 10.0},
     "medium": {"title": "🟡 Средний поиск", "min_ton": 10.0, "max_ton": 30.0},
     "hard": {"title": "🔴 Сложный поиск", "min_ton": 30.0, "max_ton": 120.0},
+    "noprice": {"title": "⚪ Без цены", "min_ton": 0.0, "max_ton": 0.0},
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -555,30 +555,83 @@ def _decompress(raw: bytes, encoding: str | None) -> bytes:
     return raw
 
 
-def _real_price(item: dict) -> float | None:
-    """Только реальная цена из API. Выдуманные цены в базу не пишем."""
-    for key in ("priceTon", "price_ton", "floorPrice", "resaleTon"):
-        val = item.get(key)
-        if isinstance(val, (int, float)) and val > 0:
-            return round(float(val), 2)
+def _to_price(val) -> float | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)) and val > 0:
+        return round(float(val), 2)
+    if isinstance(val, str):
+        try:
+            f = float(val.replace(",", ".").replace("TON", "").strip())
+            return round(f, 2) if f > 0 else None
+        except ValueError:
+            return None
+    if isinstance(val, dict):
+        for k in ("ton", "amount", "value", "price"):
+            if k in val:
+                r = _to_price(val[k])
+                if r:
+                    return r
     return None
 
 
-def _extract_records(data: dict, collection: str) -> list[tuple[str, str, float]]:
-    results = data.get("results") or []
+def _real_price(item: dict) -> float | None:
+    """Ищем реальную цену в записи: известные ключи, затем любой ключ с 'price'."""
+    for key in ("priceTon", "price_ton", "floorPrice", "resaleTon", "price"):
+        if key in item:
+            r = _to_price(item.get(key))
+            if r:
+                return r
+    for key, val in item.items():
+        if "price" in str(key).lower() or "ton" == str(key).lower():
+            r = _to_price(val)
+            if r:
+                return r
+    return None
+
+
+def _get_items(data) -> list:
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict):
+        return []
+    for key in ("results", "items", "data", "gifts", "nfts"):
+        val = data.get(key)
+        if isinstance(val, list):
+            return val
+        if isinstance(val, dict):
+            for k2 in ("results", "items", "gifts"):
+                if isinstance(val.get(k2), list):
+                    return val[k2]
+    return []
+
+
+def _get_username(item: dict) -> str:
+    owner = item.get("owner")
+    cands = [
+        item.get("username"),
+        item.get("ownerUsername"),
+        item.get("owner_username"),
+        item.get("ownerName"),
+        owner.get("username") if isinstance(owner, dict) else owner,
+    ]
+    for c in cands:
+        if isinstance(c, str) and c.strip():
+            return c.replace("t.me/", "").strip().lstrip("@").lower()
+    return ""
+
+
+def _extract_records(data, collection: str) -> list[tuple[str, str, float]]:
+    """Записи с неизвестной ценой сохраняем с price=0 (показываются в режиме
+    'Без цены'), чтобы люди находились в любом случае."""
     out: list[tuple[str, str, float]] = []
-    for item in results:
+    for item in _get_items(data):
         if not isinstance(item, dict):
             continue
-        raw_user = str(
-            item.get("username") or item.get("ownerUsername") or ""
-        ).replace("t.me/", "")
-        uname = raw_user.strip().lstrip("@").lower()
+        uname = _get_username(item)
         if not uname or uname in IGNORE_USERNAMES:
             continue
-        price = _real_price(item)
-        if price is None:
-            continue
+        price = _real_price(item) or 0.0
         gift_name = str(item.get("giftName") or item.get("name") or collection)
         gift_num = item.get("giftNumber") or item.get("number")
         slug = f"{gift_name}-{gift_num}" if gift_num else gift_name
@@ -657,11 +710,15 @@ async def _fetch_api_page(
     return None, None
 
 
+_logged_sample = False
+
+
 async def _parse_collection(
     session: aiohttp.ClientSession, collection: str, proxy: str | None
 ) -> int:
-    """Проходит коллекцию целиком: страница 1 -> узнаём totalPages -> остальные
-    страницы параллельно (с лимитом PAGE_CONCURRENCY)."""
+    """Проходит коллекцию целиком. Если API не отдаёт totalPages, листаем
+    страницы подряд, пока они не закончатся."""
+    global _logged_sample
     base = {
         "name": collection,
         "sortBy": "number",
@@ -671,34 +728,55 @@ async def _parse_collection(
 
     first, status = await _fetch_api_page(session, {**base, "page": 1}, proxy)
     if not first:
-        if status in (403, 429):
-            logging.warning(
-                f"[PARSER] {collection}: статус {status} (прокси:"
-                f" {'да' if proxy else 'нет'})"
-            )
+        logging.warning(f"[PARSER] {collection}: нет ответа, статус {status}")
         return 0
 
+    if not _logged_sample:
+        _logged_sample = True
+        items = _get_items(first)
+        logging.info(
+            f"[PARSER] пример записи: {items[0] if items else 'ПУСТО'}"
+        )
+
     total_saved = await save_targets_bulk_async(_extract_records(first, collection))
-    total_pages = int((first.get("pagination") or {}).get("totalPages") or 1)
-    last_page = min(total_pages, PARSER_MAX_PAGES)
-    if last_page < 2:
-        return total_saved
 
-    sem = asyncio.Semaphore(PAGE_CONCURRENCY)
+    pag = first.get("pagination") if isinstance(first, dict) else None
+    pag = pag if isinstance(pag, dict) else {}
+    total_pages = pag.get("totalPages") or pag.get("total_pages") or pag.get("pages")
 
-    async def one(page: int) -> int:
-        async with sem:
-            data, _ = await _fetch_api_page(session, {**base, "page": page}, proxy)
-            saved = 0
-            if data:
-                rows = _extract_records(data, collection)
-                if rows:
-                    saved = await save_targets_bulk_async(rows)
-            await asyncio.sleep(PARSER_DELAY)
-            return saved
+    if total_pages:
+        last_page = min(int(total_pages), PARSER_MAX_PAGES)
+        if last_page < 2:
+            return total_saved
+        sem = asyncio.Semaphore(PAGE_CONCURRENCY)
 
-    results = await asyncio.gather(*(one(p) for p in range(2, last_page + 1)))
-    return total_saved + sum(results)
+        async def one(page: int) -> int:
+            async with sem:
+                data, _ = await _fetch_api_page(
+                    session, {**base, "page": page}, proxy
+                )
+                saved = 0
+                if data:
+                    rows = _extract_records(data, collection)
+                    if rows:
+                        saved = await save_targets_bulk_async(rows)
+                await asyncio.sleep(PARSER_DELAY)
+                return saved
+
+        results = await asyncio.gather(*(one(p) for p in range(2, last_page + 1)))
+        return total_saved + sum(results)
+
+    # totalPages неизвестен: идём по страницам, пока есть записи
+    for page in range(2, PARSER_MAX_PAGES + 1):
+        data, _ = await _fetch_api_page(session, {**base, "page": page}, proxy)
+        if not data:
+            break
+        rows = _extract_records(data, collection)
+        if not rows:
+            break
+        total_saved += await save_targets_bulk_async(rows)
+        await asyncio.sleep(PARSER_DELAY)
+    return total_saved
 
 
 async def background_nft_parser():
@@ -838,6 +916,12 @@ def kb_quick_search_levels() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text="🔴 Сложный (30–120 TON)", callback_data="qs_page:hard:0"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⚪ Без цены (все владельцы)",
+                    callback_data="qs_page:noprice:0",
                 )
             ],
             [
@@ -1099,7 +1183,8 @@ async def cb_menu_sections(callback: types.CallbackQuery):
             "Выберите режим поиска:\n"
             "• <b>Лёгкий:</b> 5–10 TON\n"
             "• <b>Средний:</b> 10–30 TON\n"
-            "• <b>Сложный:</b> 30–120 TON"
+            "• <b>Сложный:</b> 30–120 TON\n"
+            "• <b>Без цены:</b> все найденные владельцы"
         )
         await callback.message.edit_text(text, reply_markup=kb_quick_search_levels())
         await callback.answer()
@@ -1157,9 +1242,10 @@ async def cb_quick_search_page(callback: types.CallbackQuery):
         chat_url = f"https://t.me/{clean_u}"
         if idx == len(batch) - 1:
             preview_url = nft_url
+        price_txt = f"{price:g} TON" if price > 0 else "цена не указана"
         lines.append(
             f'🔍 <a href="{nft_url}">LINK NFT</a> | @{clean_u} |'
-            f' <b>{price:g} TON</b> | <a href="{chat_url}">Написать</a>'
+            f' <b>{price_txt}</b> | <a href="{chat_url}">Написать</a>'
         )
 
     text = (
@@ -1466,6 +1552,38 @@ async def cmd_unban(message: types.Message, command: CommandObject):
     target_id = int(command.args.split()[0])
     set_user_ban(target_id, False)
     await message.answer(f"🔓 Пользователь <code>{target_id}</code> разблокирован.")
+
+
+@dp.message(Command("debug_api"))
+async def cmd_debug_api(message: types.Message, command: CommandObject):
+    """Админ: показывает сырой ответ API по коллекции (по умолчанию PlushPepe)."""
+    if not is_admin(message.from_user.id):
+        return
+    collection = (command.args or "PlushPepe").split()[0]
+    async with aiohttp.ClientSession() as session:
+        data, status = await _fetch_api_page(
+            session,
+            {"name": collection, "page": 1, "sortBy": "number",
+             "sortOrder": "asc", "limit": 3},
+            PARSER_PROXIES[0] if PARSER_PROXIES else None,
+        )
+    if not data:
+        await message.answer(
+            f"❌ Нет ответа от API. Статус: <code>{status}</code>\n"
+            "403/429 = сайт блокирует запросы."
+        )
+        return
+    items = _get_items(data)
+    keys = list(data.keys()) if isinstance(data, dict) else "list"
+    sample = json.dumps(items[0], ensure_ascii=False)[:1500] if items else "пусто"
+    parsed = _extract_records(data, collection)
+    await message.answer(
+        f"✅ Статус: <code>{status}</code>\n"
+        f"Ключи ответа: <code>{keys}</code>\n"
+        f"Записей на странице: <b>{len(items)}</b>\n"
+        f"Распознано владельцев: <b>{len(parsed)}</b>\n\n"
+        f"Пример записи:\n<code>{sample}</code>",
+    )
 
 
 # --- ЗАПУСК ---
